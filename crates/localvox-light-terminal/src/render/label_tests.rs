@@ -63,7 +63,7 @@ fn rgb_labels_and_values_keep_readable_contrast_on_background_and_selection() {
         assert_ne!(t.label, t.ink);
         assert_ne!(t.label, t.value);
         assert_ne!(t.focus, t.command);
-        for foreground in [t.label, t.ink, t.value, t.focus] {
+        for foreground in [t.label, t.ink, t.value, t.focus, t.dim, t.ok, t.error] {
             for background in [t.bg, t.selection] {
                 let (a, b) = (luminance(foreground), luminance(background));
                 let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);

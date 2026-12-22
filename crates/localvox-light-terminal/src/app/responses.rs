@@ -2,6 +2,34 @@
 use super::*;
 
 impl App {
+    fn journal_selection(&self) -> Option<String> {
+        if self.journal.follow || !self.is_journal() {
+            return None;
+        }
+        self.journal_groups().get(self.item).map(|g| g.id.clone())
+    }
+    fn restore_journal_selection(&mut self, selected: Option<String>) {
+        if !self.is_journal() {
+            return;
+        }
+        if self.journal.follow {
+            self.item = if self.journal.tail_view {
+                self.selection_len().saturating_sub(1)
+            } else {
+                0
+            };
+        } else if let Some(id) = selected {
+            if self.journal.filter.is_empty() {
+                self.journal.reveal(&id, &self.progress);
+            }
+            let rows = self.journal_groups();
+            self.item = rows
+                .iter()
+                .position(|g| g.id == id)
+                .unwrap_or_else(|| self.item.min(rows.len().saturating_sub(1)));
+        }
+    }
+
     fn accept_document(&mut self, partial: Option<&PartialInfo>) -> bool {
         if let Some(next) = partial {
             if self.document_final || self.partial.as_ref().is_some_and(|old| !next.follows(old)) {
@@ -357,7 +385,9 @@ impl App {
                     }
                 }
                 let anchor = crate::render::journal_anchor(self);
+                let selected = self.journal_selection();
                 self.progress = p;
+                self.restore_journal_selection(selected);
                 crate::render::restore_journal_anchor(self, anchor);
             }
             Data::Peaks(p) => {
@@ -401,16 +431,11 @@ impl App {
                         );
                     }
                 }
-                let selected = self.journal_groups().get(self.item).map(|g| g.id.clone());
+                let selected = self.journal_selection();
                 let anchor = crate::render::journal_anchor(self);
                 self.journal.merge(page, prepend);
                 self.journal.prune_folds(&self.progress);
-                if let Some(id) = selected {
-                    self.journal.reveal(&id, &self.progress);
-                    if let Some(index) = self.journal_groups().iter().position(|g| g.id == id) {
-                        self.item = index;
-                    }
-                }
+                self.restore_journal_selection(selected);
                 crate::render::restore_journal_anchor(self, anchor);
             }
             Data::Notes(n) => {

@@ -369,6 +369,9 @@ pub fn interrupted_stage(session_dir: &Path) -> Option<Stage> {
 pub struct StageStatus {
     pub stage: Stage,
     pub state: StageState,
+    /// Plan decision, independent of the localized note and event state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub disposition: Option<&'static str>,
     /// When the stage last started — so "running for 4 minutes" is answerable.
     pub started_at: Option<String>,
     pub ended_at: Option<String>,
@@ -416,6 +419,7 @@ pub fn fold(events: &[StageEvent]) -> Vec<StageStatus> {
         out.push(StageStatus {
             stage,
             state: last.state,
+            disposition: None,
             started_at,
             ended_at: (last.state != StageState::Running).then(|| last.at.clone()),
             updated_at: Some(last.at.clone()),

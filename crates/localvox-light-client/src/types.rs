@@ -411,6 +411,9 @@ pub struct Progress {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Execution {
+    pub scope: Option<String>,
+    pub attempts: Option<u32>,
+    pub max_attempts: Option<u32>,
     pub run: Option<String>,
     pub operation: Option<String>,
     pub state: String,
@@ -445,6 +448,7 @@ pub struct ProgressSource {
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default)]
 pub struct StageStatus {
+    pub disposition: Option<String>,
     pub stage: String,
     pub state: String,
     pub started_at: Option<String>,

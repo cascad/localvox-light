@@ -7,7 +7,7 @@ use localvox_light_client::Progress;
 pub enum NodeKind {
     Context,
     Stage,
-    Skipped,
+    History,
     Timing,
     Details,
     #[default]
@@ -45,6 +45,61 @@ mod tests {
         )
     }
     #[test]
+    fn current_import_then_folded_history_in_reverse_order_with_search_and_copy() {
+        let (mut journal, progress) = fixture();
+        journal.entries.clear();
+        for run in ["z-first", "a-second", "final-run"] {
+            let failure = run != "final-run";
+            journal.entries.push(JournalEntry {
+                run: run.into(),
+                scope: Some("import".into()),
+                stage: "download".into(),
+                status: Some(if failure { "failed" } else { "done" }.into()),
+                text: Some(format!("source {run}")),
+                ..Default::default()
+            });
+        }
+        let rows = journal.view(&progress);
+        assert!(rows[0].snapshot && rows[0].issues == 0);
+        let history = rows.last().unwrap();
+        assert_eq!(history.label, "Предыдущие запуски (2) · 2 с ошибками");
+        assert!(!rows.iter().any(|g| g.run == "a-second"));
+        journal.set_open(&history.id, true);
+        let rows = journal.view(&progress);
+        let previous = &rows[rows.len() - 2..];
+        assert_eq!(previous[0].run, "a-second");
+        assert_eq!(previous[0].note.as_deref(), Some("Скачивание источника"));
+        assert_eq!(previous[1].run, "z-first");
+        let copy = journal.copy_group(&previous[0].id, &progress);
+        assert!(copy.contains("source a-second") && !copy.contains("source z-first"));
+        journal.set_open(&history.id, false);
+        journal.filter = "source z-first".into();
+        let found = journal.view(&progress);
+        assert_eq!(found[0].kind, NodeKind::History);
+        assert_eq!(found.last().unwrap().kind, NodeKind::Details);
+        assert!(journal.expanded.is_empty());
+    }
+    #[test]
+    fn previous_run_with_two_scopes_is_counted_once() {
+        let (mut journal, progress) = fixture();
+        journal.entries.push(JournalEntry {
+            run: "early-run".into(),
+            scope: Some("final".into()),
+            stage: "transcribe".into(),
+            status: Some("done".into()),
+            ..Default::default()
+        });
+        journal.set_open("previous-runs", true);
+        let rows = journal.view(&progress);
+        assert!(rows
+            .iter()
+            .any(|g| g.label == "Предыдущие запуски (1) · 1 с ошибками"));
+        assert_eq!(rows.last().unwrap().children, 2);
+        let copy = journal.copy_group(&rows.last().unwrap().id, &progress);
+        assert!(copy.contains("Во время записи") && copy.contains("После остановки"));
+    }
+
+    #[test]
     fn mixed_history_has_one_stage_result_and_retains_all_nested_timers_and_commands() {
         let (journal, progress) = fixture();
         let rows = journal.view(&progress);
@@ -53,17 +108,21 @@ mod tests {
                 .filter(|g| g.kind == NodeKind::Context)
                 .map(|g| g.label.as_str())
                 .collect::<Vec<_>>(),
-            ["Во время записи", "После остановки"]
+            ["После остановки", "Во время записи"]
         );
         assert_eq!(
             rows.iter()
                 .filter(|g| g.kind == NodeKind::Stage)
                 .map(|g| g.stage.as_str())
                 .collect::<Vec<_>>(),
-            ["transcribe", "punctuation", "summary"]
+            ["transcribe", "punctuation", "refine", "cleanup", "summary"]
         );
         assert!(rows.iter().all(|g| g.kind != NodeKind::Operation));
-        assert!(rows[0].issues > 0, "a folded early failure remains visible");
+        assert!(
+            rows.iter()
+                .any(|g| g.label == "Во время записи" && g.issues > 0),
+            "a folded early failure remains visible"
+        );
         let stage = rows.iter().find(|g| g.stage == "summary").unwrap();
         assert_eq!(stage.elapsed_sec, Some(58.0));
         let copy = journal.copy_group(&stage.id, &progress);
@@ -247,11 +306,16 @@ impl Journal {
             .as_ref()
             .and_then(|e| e.run.as_deref())
             .or_else(|| (!progress.stages.is_empty()).then_some("@planned"));
-        let current_scope = raw
-            .iter()
-            .rev()
-            .find(|g| Some(g.run.as_str()) == current_run)
-            .and_then(|g| g.scope.as_deref());
+        let current_scope = progress
+            .execution
+            .as_ref()
+            .and_then(|e| e.scope.as_deref())
+            .or_else(|| {
+                raw.iter()
+                    .rev()
+                    .find(|g| Some(g.run.as_str()) == current_run)
+                    .and_then(|g| g.scope.as_deref())
+            });
         let mut nodes: Vec<Group> = Vec::new();
         let mut indices = HashMap::<String, usize>::new();
         let add_context = |nodes: &mut Vec<Group>,
@@ -275,7 +339,10 @@ impl Journal {
                     scope: scope.map(str::to_owned),
                     label,
                     kind: NodeKind::Context,
-                    default_open: scope != Some("recording"),
+                    snapshot: current_run == Some(run) && current_scope == scope,
+                    default_open: current_run.map_or(scope != Some("recording"), |id| {
+                        id == run && current_scope == scope
+                    }),
                     ..Default::default()
                 });
             }
@@ -353,6 +420,7 @@ impl Journal {
                     });
                 }
                 let node = &mut nodes[indices[&id]];
+                node.snapshot = true;
                 node.status = stage.state.clone();
                 node.started_at = stage.started_at.clone();
                 node.ended_at = stage.ended_at.clone();
@@ -364,6 +432,11 @@ impl Journal {
                 node.done = stage.done;
                 node.total = stage.total;
                 node.note = stage.note.clone();
+                if stage.disposition.as_deref() == Some("reused") {
+                    node.started_at = None;
+                    node.ended_at = None;
+                    continue;
+                }
                 node.elapsed_sec = stage
                     .started_at
                     .as_deref()
@@ -373,6 +446,43 @@ impl Journal {
                         let end = chrono::DateTime::parse_from_rfc3339(end).ok()?;
                         (end >= start).then(|| (end - start).num_milliseconds() as f64 / 1000.0)
                     });
+            }
+        }
+        // A failure can precede the first stage event. Keep the queue's full
+        // message reachable on the run if no single failed stage owns it.
+        if let Some((run, error)) = current_run.zip(
+            progress
+                .execution
+                .as_ref()
+                .filter(|e| matches!(e.state.as_str(), "failed" | "retry_wait" | "queued"))
+                .and_then(|e| e.error.as_deref()),
+        ) {
+            let failed = nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| {
+                    g.snapshot
+                        && g.kind == NodeKind::Stage
+                        && (matches!(g.status.as_str(), "failed" | "invalid")
+                            || g.status == "queued"
+                                && progress
+                                    .execution
+                                    .as_ref()
+                                    .is_some_and(|e| e.next.first() == Some(&g.stage)))
+                })
+                .map(|(i, _)| i)
+                .collect::<Vec<_>>();
+            let owner = match failed.as_slice() {
+                [i] => *i,
+                _ => indices[&context(run, current_scope)],
+            };
+            let details = &mut nodes[owner].details;
+            if !details.iter().any(|e| e.text.as_deref() == Some(error)) {
+                details.push(JournalEntry {
+                    text: Some(safe_text(error)),
+                    status: Some("failed".into()),
+                    ..Default::default()
+                });
             }
         }
         // A missing or out-of-page parent remains visible rather than changing
@@ -465,33 +575,6 @@ impl Journal {
             indices.insert(node.id.clone(), nodes.len());
             nodes.push(node);
         }
-        // Optional manual cleaners are one folded branch, not two promised steps.
-        let skipped = nodes
-            .iter()
-            .filter(|g| {
-                g.kind == NodeKind::Stage
-                    && g.status == "skipped"
-                    && matches!(g.stage.as_str(), "refine" | "cleanup")
-            })
-            .map(|g| g.id.clone())
-            .collect::<Vec<_>>();
-        for id in skipped {
-            let index = indices[&id];
-            let parent = nodes[index].parent.clone().unwrap();
-            let group_id = format!("{parent}/not-requested");
-            if !indices.contains_key(&group_id) {
-                indices.insert(group_id.clone(), nodes.len());
-                nodes.push(Group {
-                    id: group_id.clone(),
-                    parent: Some(parent),
-                    kind: NodeKind::Skipped,
-                    label: "Не запускались".into(),
-                    status: "skipped".into(),
-                    ..Default::default()
-                });
-            }
-            nodes[index].parent = Some(group_id);
-        }
         let worker_stages = workers.values().cloned().collect::<HashSet<_>>();
         let technical = nodes
             .iter()
@@ -514,7 +597,12 @@ impl Journal {
                 scope: stage.scope.clone(),
                 stage: stage.stage.clone(),
                 parent: Some(stage.id.clone()),
-                label: if stage.kind == NodeKind::Context {
+                label: if details
+                    .iter()
+                    .any(|e| matches!(e.status.as_deref(), Some("failed" | "invalid")))
+                {
+                    "Подробности ошибки"
+                } else if stage.kind == NodeKind::Context {
                     "Логи запуска"
                 } else {
                     "Логи и команда"
@@ -573,6 +661,54 @@ impl Journal {
                 ..Default::default()
             });
         }
+        // A run can contain more than one context. Keep its original branches
+        // together without inventing a relationship between unrelated recordings.
+        let mut previous = HashMap::<String, Vec<usize>>::new();
+        if let Some(run) = current_run {
+            for (i, node) in nodes.iter().enumerate() {
+                if node.kind == NodeKind::Context && node.run != run {
+                    previous.entry(node.run.clone()).or_default().push(i);
+                }
+            }
+            previous.retain(|_, group| {
+                group
+                    .iter()
+                    .any(|&i| nodes[i].scope.as_deref() != Some("recording"))
+            });
+            if !previous.is_empty() {
+                nodes.push(Group {
+                    id: "previous-runs".into(),
+                    kind: NodeKind::History,
+                    label: if run == "@planned" {
+                        "Другие запуски"
+                    } else {
+                        "Предыдущие запуски"
+                    }
+                    .into(),
+                    ..Default::default()
+                });
+                for (run, group) in &previous {
+                    let parent = if group.len() == 1 {
+                        group[0]
+                    } else {
+                        let id = format!("historical-run:{run}");
+                        for &i in group {
+                            nodes[i].parent = Some(id.clone());
+                        }
+                        nodes.push(Group {
+                            id,
+                            run: run.clone(),
+                            kind: NodeKind::Context,
+                            first_at: nodes[group[0]].first_at.clone(),
+                            label: "Запуск".into(),
+                            ..Default::default()
+                        });
+                        nodes.len() - 1
+                    };
+                    nodes[parent].parent = Some("previous-runs".into());
+                }
+            }
+        }
         // Repair only malformed presentation edges; keep original parent IDs in
         // the copied facts. Every operation remains reachable from its stage.
         let links = nodes
@@ -617,12 +753,16 @@ impl Journal {
                 children.entry(parent.clone()).or_default().push(i);
             }
         }
-        for list in children.values_mut() {
-            if list
-                .iter()
-                .all(|i| matches!(nodes[*i].kind, NodeKind::Stage | NodeKind::Skipped))
-            {
+        for (parent, list) in &mut children {
+            if parent == "previous-runs" {
+                // IDs are opaque. The first loaded event defines journal order.
+                list.sort_by_key(|i| std::cmp::Reverse(previous[&nodes[*i].run][0]));
+            } else if list.iter().any(|i| nodes[*i].kind == NodeKind::Stage) {
                 list.sort_by_key(|i| {
+                    let g = &nodes[*i];
+                    if g.kind != NodeKind::Stage {
+                        return 100;
+                    }
                     [
                         "download",
                         "extract",
@@ -633,21 +773,9 @@ impl Journal {
                         "summary",
                     ]
                     .iter()
-                    .position(|name| *name == nodes[*i].stage)
+                    .position(|name| *name == g.stage)
                     .unwrap_or(99)
                 });
-            }
-        }
-        for i in 0..nodes.len() {
-            if nodes[i].kind == NodeKind::Skipped {
-                let names = children
-                    .get(&nodes[i].id)
-                    .into_iter()
-                    .flatten()
-                    .map(|i| nodes[*i].label.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                nodes[i].label = format!("Не запускались · {names}");
             }
         }
         let mut ordered = Vec::new();
@@ -659,6 +787,12 @@ impl Journal {
             .filter(|(_, g)| g.parent.is_none())
             .map(|(i, _)| (i, 0))
             .collect::<Vec<_>>();
+        // The stack is consumed from the back.
+        stack.sort_by_key(|(i, _)| match nodes[*i].kind {
+            NodeKind::History => 0,
+            NodeKind::Context if nodes[*i].snapshot => 2,
+            _ => 1,
+        });
         while let Some((i, depth)) = stack.pop() {
             if !visited.insert(i) {
                 continue;
@@ -701,6 +835,36 @@ impl Journal {
                     .filter(|parent| *parent < i)
                 {
                     ordered[parent].issues += issues;
+                }
+            }
+        }
+        if let Some(&index) = ordered_indices.get("previous-runs") {
+            let failed = ordered
+                .iter()
+                .filter(|g| g.parent.as_deref() == Some("previous-runs") && g.issues > 0)
+                .count();
+            let count = previous.len();
+            let prefix = if self.before.is_some() || self.truncated || self.tail_gap {
+                "загружено "
+            } else {
+                ""
+            };
+            let history = &mut ordered[index];
+            history.label.push_str(&format!(" ({prefix}{count})"));
+            if failed > 0 {
+                history.label.push_str(&format!(" · {failed} с ошибками"));
+            }
+        }
+        for i in 0..ordered.len() {
+            if ordered[i].kind == NodeKind::Stage && ordered[i].issues > 0 {
+                if let Some(&p) = ordered[i]
+                    .parent
+                    .as_ref()
+                    .and_then(|id| ordered_indices.get(id))
+                {
+                    if !ordered[p].snapshot && ordered[p].note.is_none() {
+                        ordered[p].note = Some(ordered[i].label.clone());
+                    }
                 }
             }
         }

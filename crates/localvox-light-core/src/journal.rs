@@ -178,13 +178,25 @@ pub fn execution_identity(
     session: &Path,
     execution: Option<&str>,
 ) -> (Option<String>, Option<String>) {
+    let (run, operation, _) = execution_context(session, execution);
+    (run, operation)
+}
+
+pub(crate) fn execution_context(
+    session: &Path,
+    execution: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>) {
     let meta = metadata(session);
     let operation = if execution.is_some() && meta.execution.as_deref() == execution {
         meta.active_operation
     } else {
         None
     };
-    ((!meta.run.is_empty()).then_some(meta.run), operation)
+    (
+        (!meta.run.is_empty()).then_some(meta.run),
+        operation,
+        meta.scope,
+    )
 }
 pub(crate) fn execution_scope(session: &Path) -> Option<String> {
     metadata(session).scope

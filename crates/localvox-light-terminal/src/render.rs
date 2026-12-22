@@ -5,6 +5,7 @@ mod console;
 mod documents;
 mod overlays;
 mod playback;
+mod progress;
 use playback::player_bar;
 mod lists;
 use lists::{items, list_block, nav};
@@ -486,7 +487,7 @@ fn journal_duration(seconds: Option<f64>) -> String {
 }
 
 fn journal_projection(a: &App, t: Theme) -> JournalProjection {
-    let uncertain = a.errors.contains_key(&Resource::Progress);
+    let uncertain = a.errors.contains_key(&Resource::Progress) || a.progress.queue_error.is_some();
     let clock_ms = if uncertain {
         a.progress
             .at
@@ -499,23 +500,9 @@ fn journal_projection(a: &App, t: Theme) -> JournalProjection {
     };
     let mut markers = Vec::new();
     let end = if a.preferences.ascii { "+" } else { "└" };
-    let mut lines = vec![Line::from(Span::styled(
-        format!(
-            "{} Сведения о записи · I",
-            if a.preferences.ascii {
-                if a.metadata_open {
-                    "[-]"
-                } else {
-                    "[+]"
-                }
-            } else if a.metadata_open {
-                "▾"
-            } else {
-                "▸"
-            }
-        ),
-        t.heading_style(),
-    ))];
+    use crate::journal::NodeKind;
+    let table = progress::Table::new(document_dimensions(a).0);
+    let mut lines = progress::overview(a, t, clock_ms, uncertain);
     if a.metadata_open {
         for line in a.metadata_text().lines() {
             lines.push(Line::from(Span::styled(
@@ -528,146 +515,7 @@ fn journal_projection(a: &App, t: Theme) -> JournalProjection {
             )));
         }
     }
-    lines.push(Line::from(""));
-    lines.push(Line::from(Span::styled("Обработка", t.heading_style())));
-    if a.progress.queue_error.is_some() {
-        lines.push(Line::from(Span::styled(
-            "Очередь недоступна · ~ консоль",
-            Style::default().fg(t.error),
-        )));
-    }
-    if let Some(p) = &a.progress.partial {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "├ Сохранено {} · STT {} · текст {}",
-                timecode(p.sealed_end_sec),
-                timecode(p.stt_end_sec),
-                timecode(p.text_end_sec)
-            ),
-            Style::default().fg(t.dim),
-        )));
-        lines.push(Line::from(Span::styled(
-            "└ Финализация / summary ждут Stop и полного STT",
-            Style::default().fg(t.dim),
-        )));
-    }
-    if let Some(timing) = &a.progress.timing {
-        let duration = |v: Option<f64>| {
-            v.filter(|s| s.is_finite() && *s >= 0.0)
-                .map(|s| {
-                    if timing.stages_sec.is_some() {
-                        processing_duration(s)
-                    } else {
-                        timecode(s)
-                    }
-                })
-                .unwrap_or_else(|| "—".into())
-        };
-        lines.push(Line::from(Span::styled(
-            format!(
-                "Ожидание старта: {} · после старта: {} · всего: {}",
-                duration(if timing.stages_sec.is_some() {
-                    timing
-                        .total_sec
-                        .zip(timing.processing_sec)
-                        .map(|(total, part)| processing_remainder(total, part))
-                } else {
-                    timing.queue_sec
-                }),
-                duration(timing.processing_sec),
-                duration(timing.total_sec)
-            ),
-            Style::default().fg(t.dim),
-        )));
-    }
-    if let Some(execution) = &a.progress.execution {
-        let elapsed = execution
-            .since
-            .as_deref()
-            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-            .filter(|at| clock_ms >= at.timestamp_millis())
-            .map(|at| timecode(((clock_ms - at.timestamp_millis()) as f64) / 1000.0))
-            .unwrap_or_else(|| "время неизвестно".into());
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{}{}",
-                if uncertain {
-                    "Текущее выполнение не подтверждено; последний полученный статус".into()
-                } else if a.progress.queue_error.is_some() {
-                    "Статус очереди недоступен · ~ консоль".into()
-                } else {
-                    format!(
-                        "{}{}",
-                        safe_label(&execution.message),
-                        execution
-                            .current
-                            .as_deref()
-                            .map(|stage| format!(" · {}", crate::journal::stage_name(stage)))
-                            .unwrap_or_default()
-                    )
-                },
-                if ["running", "queued", "retry_wait", "blocked", "stalled"]
-                    .contains(&execution.state.as_str())
-                {
-                    format!(" · {elapsed}")
-                } else {
-                    String::new()
-                }
-            ),
-            Style::default().fg(
-                if uncertain
-                    || ["blocked", "stalled", "failed", "unavailable", "attention"]
-                        .contains(&execution.state.as_str())
-                {
-                    t.error
-                } else if execution.state == "cancelled" {
-                    t.dim
-                } else {
-                    t.busy
-                },
-            ),
-        )));
-        lines.push(Line::from(Span::styled(
-            format!(
-                "Далее: {}",
-                if execution.next.is_empty() {
-                    if ["untracked", "unavailable", "attention"].contains(&execution.state.as_str())
-                    {
-                        "план не подтверждён".into()
-                    } else {
-                        "следующих этапов нет".into()
-                    }
-                } else {
-                    execution
-                        .next
-                        .iter()
-                        .map(|stage| crate::journal::stage_name(stage))
-                        .collect::<Vec<_>>()
-                        .join(" → ")
-                }
-            ),
-            Style::default().fg(t.dim),
-        )));
-        if let Some(at) = &execution.retry_at {
-            lines.push(Line::from(Span::styled(
-                format!("Повтор не раньше: {}", safe_label(at)),
-                Style::default().fg(t.dim),
-            )));
-        }
-    }
-    lines.push(Line::from(""));
     let history_start = lines.len();
-    lines.push(Line::from(Span::styled(
-        format!(
-            "Журнал · j/k выбор · h/l детали · y копия · / фильтр · End хвост · o раньше{}",
-            if a.journal.unseen > 0 {
-                format!(" · новых {}", a.journal.unseen)
-            } else {
-                String::new()
-            }
-        ),
-        Style::default().fg(t.dim),
-    )));
     if a.journal.reset_notice {
         lines.push(Line::from(Span::styled(
             "Файл истории сменился. Показаны события нового журнала.",
@@ -676,7 +524,7 @@ fn journal_projection(a: &App, t: Theme) -> JournalProjection {
     }
     if a.journal.truncated {
         lines.push(Line::from(Span::styled(
-            "Показана часть истории; сворачивание строк — отдельное действие.",
+            "Загружена часть истории · o раньше",
             Style::default().fg(t.busy),
         )));
     }
@@ -697,19 +545,17 @@ fn journal_projection(a: &App, t: Theme) -> JournalProjection {
     }
     let groups = a.journal_groups();
     for (index, g) in groups.iter().enumerate() {
-        let snapshot_stage = (g.kind == crate::journal::NodeKind::Stage
-            && g.run
-                == a.progress
-                    .execution
-                    .as_ref()
-                    .and_then(|e| e.run.as_deref())
-                    .unwrap_or("@planned"))
-        .then(|| a.progress.stages.iter().find(|s| s.stage == g.stage))
-        .flatten();
-        let stage_timing = g.stage_timing(
-            a.progress.execution.as_ref().and_then(|e| e.run.as_deref()),
-            &a.progress.stages,
-        );
+        let snapshot_stage = (g.snapshot && g.kind == NodeKind::Stage)
+            .then(|| a.progress.stages.iter().find(|s| s.stage == g.stage))
+            .flatten();
+        let stage_timing = snapshot_stage
+            .filter(|s| s.disposition.as_deref() != Some("reused"))
+            .and_then(|_| {
+                g.stage_timing(
+                    a.progress.execution.as_ref().and_then(|e| e.run.as_deref()),
+                    &a.progress.stages,
+                )
+            });
         let active = !uncertain
             && (snapshot_stage.is_some_and(|s| s.state == "running")
                 && a.progress
@@ -775,18 +621,23 @@ fn journal_projection(a: &App, t: Theme) -> JournalProjection {
         };
         let open = a.journal.is_open(g)
             || !a.journal.filter.is_empty()
-                && g.text()
-                    .to_lowercase()
-                    .contains(&a.journal.filter.to_lowercase());
+                && (groups
+                    .get(index + 1)
+                    .is_some_and(|next| next.depth > g.depth)
+                    || g.text()
+                        .to_lowercase()
+                        .contains(&a.journal.filter.to_lowercase()));
         let container =
             g.children > 0 || !g.details.is_empty() || g.note.is_some() || g.command.is_some();
-        let indent = "  ".repeat(g.depth);
+        let indent = "  ".repeat(if g.snapshot { 0 } else { g.depth });
         let fold = if container {
             if open {
                 "▾"
             } else {
                 "▸"
             }
+        } else if g.kind == NodeKind::Stage {
+            " "
         } else {
             end
         };
@@ -803,26 +654,14 @@ fn journal_projection(a: &App, t: Theme) -> JournalProjection {
             format!("{indent}{fold} "),
             Style::default().fg(t.dim),
         )];
-        if matches!(
-            g.kind,
-            crate::journal::NodeKind::Context
-                | crate::journal::NodeKind::Skipped
-                | crate::journal::NodeKind::Timing
-                | crate::journal::NodeKind::Details
-        ) {
+        if g.kind == NodeKind::Stage {
+            spans.extend(table.row(a, t, g, state, seconds, uncertain));
+        } else if g.kind == NodeKind::Context && g.snapshot && open {
+            spans.push(Span::styled(table.heading(g), t.heading_style()));
+        } else if g.kind == NodeKind::Context && !g.snapshot {
+            spans.extend(progress::history_context(g, t));
+        } else if g.kind != NodeKind::Operation {
             spans.push(Span::styled(safe_label(&g.label), t.heading_style()));
-            if g.kind == crate::journal::NodeKind::Context && g.elapsed_sec.is_some() {
-                spans.push(Span::styled(
-                    format!(" · измерено {duration}"),
-                    Style::default().fg(t.dim),
-                ));
-            }
-            if let (Some(first), Some(last)) = (g.first_at.get(11..19), g.at.get(11..19)) {
-                spans.push(Span::styled(
-                    format!(" · события {first}–{last}"),
-                    Style::default().fg(t.dim),
-                ));
-            }
         } else {
             spans.push(Span::styled(
                 format!("{} ", state_symbol(state, a.preferences.ascii)),
@@ -871,79 +710,65 @@ fn journal_projection(a: &App, t: Theme) -> JournalProjection {
                 }
             }
         }
-        if g.issues > 0 {
-            spans.push(Span::styled(
-                " · ошибки в истории",
-                Style::default().fg(t.error),
-            ));
+        if !open
+            && g.issues > 0
+            && !matches!(state, "failed" | "invalid")
+            && (matches!(
+                g.kind,
+                NodeKind::Stage | NodeKind::Operation | NodeKind::Details
+            ) || g.kind == NodeKind::Context && g.snapshot)
+        {
+            spans.push(Span::styled(" · !", Style::default().fg(t.error)));
         }
-        if g.kind == crate::journal::NodeKind::Operation && !g.at.is_empty() {
+        if g.kind == NodeKind::Operation && !g.at.is_empty() {
             spans.push(Span::styled(
                 format!(" {}", g.at.get(11..19).unwrap_or("")),
                 Style::default().fg(t.dim),
             ));
         }
         let mut line = Line::from(spans);
+        if g.kind == NodeKind::Stage && state == "running" {
+            let remaining = usize::from(document_dimensions(a).0).saturating_sub(line.width());
+            line.spans.push(Span::raw(" ".repeat(remaining)));
+            line = line.style(selection_style(t).add_modifier(Modifier::BOLD));
+        }
         if a.focus == 2 && index == a.item {
-            line = line.style(selection_style(t));
+            line = line.style(selection_style(t).add_modifier(Modifier::UNDERLINED));
         }
         markers.push((g.id.clone(), lines.len()));
         lines.push(line);
-        if let Some(note) = &g.note {
-            if open
-                || matches!(
-                    state,
-                    "running" | "failed" | "invalid" | "blocked" | "cancelled" | "skipped"
-                )
-            {
-                lines.push(Line::from(Span::styled(
+        if let Some(note) = g.note.as_deref().filter(|_| g.kind != NodeKind::Context) {
+            let failure = matches!(state, "failed" | "invalid");
+            let explain = failure
+                && (!g.snapshot
+                    || a.progress
+                        .execution
+                        .as_ref()
+                        .and_then(|e| e.error.as_ref())
+                        .is_none());
+            let legacy_skip =
+                state == "skipped" && snapshot_stage.is_some_and(|s| s.disposition.is_none());
+            if open || explain || legacy_skip {
+                let text = if !open && failure {
                     format!(
-                        "{indent}  {}",
-                        if matches!(state, "failed" | "invalid") {
-                            "Причина отказа · ~ консоль".into()
-                        } else {
-                            safe_label(note)
-                        }
-                    ),
-                    Style::default().fg(if matches!(state, "failed" | "invalid") {
-                        t.error
-                    } else {
-                        t.dim
-                    }),
-                )));
-            }
-        }
-        if state == "running" {
-            if let Some(at) = snapshot_stage
-                .and_then(|s| s.updated_at.as_deref())
-                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
-                .filter(|at| clock_ms >= at.timestamp_millis())
-            {
-                lines.push(Line::from(Span::styled(
-                    format!(
-                        "{indent}  Последний сигнал: {} назад · heartbeat не означает прогресс",
-                        timecode((clock_ms - at.timestamp_millis()) as f64 / 1000.0)
-                    ),
-                    Style::default().fg(t.dim),
-                )));
-            }
-        }
-        for e in &g.details {
-            if matches!(e.status.as_deref(), Some("failed" | "invalid")) {
-                lines.push(Line::from(Span::styled(
-                    format!("{indent}  ! Причина отказа · ~ консоль"),
-                    Style::default().fg(t.error),
-                )));
-            }
-        }
-        let count = g.hidden_lines();
-        if count > 0 {
-            lines.push(Line::from(Span::styled(
-                if open {
-                    format!("{indent}  − свернуть")
+                        "Причина отказа · {}",
+                        safe_label(note.lines().next().unwrap_or(""))
+                            .chars()
+                            .take(85)
+                            .collect::<String>()
+                    )
                 } else {
-                    format!("{indent}  + {count} lines")
-                },
+                    safe_label(note)
+                };
+                lines.push(Line::from(Span::styled(
+                    format!("{indent}  {text}"),
+                    Style::default().fg(if failure { t.error } else { t.dim }),
+                )));
+            }
+        }
+        if !open && g.kind == NodeKind::Operation && g.hidden_lines() > 0 {
+            lines.push(Line::from(Span::styled(
+                format!("{indent}  строк {}", g.hidden_lines()),
                 Style::default().fg(t.dim),
             )));
         }
@@ -968,11 +793,17 @@ fn journal_projection(a: &App, t: Theme) -> JournalProjection {
                 lines.push(Line::from(spans));
             }
             for e in &g.details {
-                if !matches!(e.status.as_deref(), Some("failed" | "invalid")) {
+                if e.text.is_some() {
                     for text in safe_text(e.text.as_deref().unwrap_or("")).split('\n') {
                         lines.push(Line::from(Span::styled(
                             format!("{indent}  {} {text}", e.at.get(11..19).unwrap_or("")),
-                            Style::default().fg(t.dim),
+                            Style::default().fg(
+                                if matches!(e.status.as_deref(), Some("failed" | "invalid")) {
+                                    t.error
+                                } else {
+                                    t.dim
+                                },
+                            ),
                         )));
                     }
                 }
@@ -1007,7 +838,7 @@ fn wrapped_offsets(lines: &[Line], width: u16) -> Vec<usize> {
 }
 fn journal_scroll(a: &App, width: u16, height: u16, max: u16) -> u16 {
     if a.journal.follow {
-        return max;
+        return if a.journal.tail_view { max } else { 0 };
     }
     let mut offset = a.scroll.min(max) as usize;
     if a.follow_selection {
@@ -1081,6 +912,8 @@ fn context(f: &mut Frame, a: &App, area: Rect, t: Theme) {
             "Enter изменить\ns сохранить\nA основные / все\n/ найти настройку\n\n~ консоль ошибок"
         } else if a.view == View::Notes {
             "Enter открыть заметки\nj/k выбор\nd / Delete удалить\nEnter / s подтвердить\nn новая заметка\ny копировать заметку\nEsc назад\n\n~ консоль ошибок"
+        } else if a.view == View::Archive && a.tab == Tab::Progress {
+            "j/k ↑↓ выбор\nh/l ←→ свернуть/открыть\nEnter переключить\ny / Ctrl+Y копия ветки\n/ фильтр · o раньше\nPgUp/PgDn страницы\nHome начало · End хвост\nI сведения о записи\ni добавить YouTube / URL\nr переварить запись\nX отменить обработку\n~ / F12 консоль ошибок\n\nSpace пуск / пауза\np слушать фрагмент\ng перейти ко времени\nF6 стрелки плееру\nAlt+←/→ ±15 с\n: / F2 все действия"
         } else if a.view == View::Archive && a.tab == Tab::Summary {
             "y копировать блок сводки\nCtrl+Y вся сводка\n3 весь текст\nI сведения о записи\nr переварить запись\nEsc назад к списку\n\n~ консоль ошибок"
         } else if a.view == View::Archive && a.tab == Tab::Transcript {
@@ -1376,6 +1209,15 @@ mod tests {
         }
     }
 
+    fn has_stage(text: &str, name: &str, status: &str, time: &str) -> bool {
+        text.lines().any(|line| {
+            line.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains(&format!("{name} {status} {time}"))
+        })
+    }
+
     #[test]
     fn waiting_and_running_pipeline_keep_their_reason_next_step_and_clock_visible() {
         let mut app = App {
@@ -1431,7 +1273,7 @@ mod tests {
                 .join("\n")
         };
         assert!(text(&app).contains("Ожидает свободного обработчика · 00:05"));
-        assert!(text(&app).contains("Далее: Сводка"));
+        assert!(has_stage(&text(&app), "Сводка", "в очереди", "—"));
         app.wall_ms += 2000;
         assert!(text(&app).contains("00:07"));
         let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
@@ -1444,7 +1286,8 @@ mod tests {
         app.progress.stages[3].state = "running".into();
         app.progress.stages[3].started_at = Some("2026-10-31T07:00:25Z".into());
         app.progress.stages[3].updated_at = Some("2026-10-31T07:00:26Z".into());
-        assert!(text(&app).contains("Этап выполняется · 00:02"));
+        assert!(text(&app).contains("Сводка · этап 2 из 2"));
+        assert!(has_stage(&text(&app), "Сводка", "идёт", "00:02"));
         app.journal.merge(
             serde_json::from_str(include_str!("../../../tests/fixtures/journal.json")).unwrap(),
             false,
@@ -1477,7 +1320,7 @@ mod tests {
         app.progress.stages[3].state = "done".into();
         app.progress.stages[3].ended_at = Some("2026-10-31T07:00:30Z".into());
         let finished = text(&app);
-        assert!(finished.contains("Сводка · готово · 00:05"));
+        assert!(has_stage(&finished, "Сводка", "готово", "00:05"));
         app.wall_ms += 60_000;
         assert_eq!(
             text(&app),
@@ -1871,7 +1714,10 @@ mod tests {
                 .join("\n")
         };
         let initial = text(&app);
-        assert!(initial.contains("Сводка · готово · 06:19"), "{initial}");
+        assert!(
+            has_stage(&initial, "Сводка", "готово", "06:19"),
+            "{initial}"
+        );
         assert!(initial.contains("<1 с"), "{initial}");
         app.wall_ms += 3_600_000;
         assert_eq!(
@@ -1894,10 +1740,13 @@ mod tests {
         );
         insta::assert_debug_snapshot!("journal_stage_duration_tail", terminal.backend().buffer());
         app.progress.execution.as_mut().unwrap().run = Some("another-run".into());
-        assert!(text(&app).contains("Сводка · готово · время неизвестно"));
+        assert!(text(&app).contains("Предыдущие запуски (1)"));
+        app.journal.set_open("previous-runs", true);
+        app.journal.set_open("context:r/unknown", true);
+        assert!(has_stage(&text(&app), "Сводка", "готово", "неизв."));
         app.progress.execution.as_mut().unwrap().run = Some("r".into());
         app.progress.stages[0].started_at = None;
-        assert!(text(&app).contains("Сводка · готово · время неизвестно"));
+        assert!(has_stage(&text(&app), "Сводка", "готово", "неизв."));
         app.progress.stages[0].started_at = Some("2026-11-10T22:20:00+03:00".into());
         app.progress.stages[0].ended_at = None;
         app.progress.stages[0].state = "running".into();
@@ -1911,11 +1760,16 @@ mod tests {
         app.wall_ms = chrono::DateTime::parse_from_rfc3339("2026-11-10T22:25:16+03:00")
             .unwrap()
             .timestamp_millis();
-        assert!(text(&app).contains("Сводка · идёт · 05:16"));
+        assert!(has_stage(&text(&app), "Сводка", "идёт", "05:16"));
         app.wall_ms += 1000;
-        assert!(text(&app).contains("Сводка · идёт · 05:17"));
+        assert!(has_stage(&text(&app), "Сводка", "идёт", "05:17"));
         app.errors.insert(Resource::Progress, "offline".into());
-        assert!(text(&app).contains("Сводка · завершение не зафиксировано · время неизвестно"));
+        assert!(has_stage(
+            &text(&app),
+            "Сводка",
+            "нет подтверждения",
+            "неизв."
+        ));
     }
     #[test]
     fn snapshot_wide_light() {

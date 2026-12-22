@@ -46,6 +46,19 @@ pub(super) fn draw(f: &mut Frame, a: &App, area: Rect, t: Theme, record_key: &st
             t,
             &["j/k ↑↓ выбор", "Enter/l открыть", "Esc меню"],
         ),
+        2 if a.is_journal() && area.width < 125 => hints(
+            area.width,
+            t,
+            &[
+                "j/k выбор",
+                "h/l детали",
+                "/ найти",
+                "y/Ctrl+Y ветка",
+                "o раньше",
+                "End хвост",
+                "Esc список",
+            ],
+        ),
         3 => hints(area.width, t, &["Esc документ"]),
         _ => {
             let copy = match (a.view, a.tab) {

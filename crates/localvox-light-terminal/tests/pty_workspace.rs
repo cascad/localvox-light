@@ -927,7 +927,7 @@ fn mixed_journal_uses_real_vim_keys_to_open_the_selected_stage_and_keep_nested_c
     writer.write_all(b"\t\r5").unwrap();
     writer.flush().unwrap();
     wait_for(
-        "После остановки",
+        "Этап · После остановки",
         &mut all,
         &mut screen,
         &rx,
@@ -937,7 +937,7 @@ fn mixed_journal_uses_real_vim_keys_to_open_the_selected_stage_and_keep_nested_c
     );
     assert!(screen.screen().contents().contains("Во время записи"));
     assert!(!screen.screen().contents().contains("Ответ модели"));
-    writer.write_all(b"\x1b[Hjjjjl").unwrap();
+    writer.write_all(b"\x1b[Hjjjjjl").unwrap();
     writer.flush().unwrap();
     wait_for(
         "Ответ модели",
@@ -1190,7 +1190,7 @@ fn exercise_terminal(vox: bool, full_exit: bool, confirm_key: &[u8]) {
     writer.write_all(b"\t\r5").unwrap();
     writer.flush().unwrap();
     wait_for(
-        "Проход 1",
+        "Другие запуски (1)",
         &mut all,
         &mut screen,
         &rx,
@@ -1198,10 +1198,12 @@ fn exercise_terminal(vox: bool, full_exit: bool, confirm_key: &[u8]) {
         &mut queries,
         deadline,
     );
-    writer.write_all(b"\x1b[Hjljlj").unwrap();
+    // End selects history, Enter opens it. Open the unbound run with Right,
+    // then navigate through the same stage and log branches with Vim keys.
+    writer.write_all(b"\x1b[F\r\x1b[B\x1b[Cjljlj").unwrap();
     writer.flush().unwrap();
     wait_for(
-        "+ 35 lines",
+        "строк 35",
         &mut all,
         &mut screen,
         &rx,
@@ -1225,8 +1227,7 @@ fn exercise_terminal(vox: bool, full_exit: bool, confirm_key: &[u8]) {
     wait_until(
         "h collapses the selected journal group",
         |_, s| {
-            s.contents().contains("+ 35 lines")
-                && !s.contents().contains("Диагностическая строка 1")
+            s.contents().contains("строк 35") && !s.contents().contains("Диагностическая строка 1")
         },
         &mut all,
         &mut screen,

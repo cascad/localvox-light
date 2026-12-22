@@ -172,6 +172,8 @@ pub struct View {
 
 #[derive(Serialize, Debug)]
 pub struct Execution {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
     pub run: Option<String>,
     pub operation: Option<String>,
     pub state: String,
@@ -180,6 +182,10 @@ pub struct Execution {
     pub error: Option<String>,
     pub current: Option<Stage>,
     pub phase: Option<JobPhase>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub attempts: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_attempts: Option<u32>,
     pub since: Option<String>,
     pub next: Vec<Stage>,
     pub retry_at: Option<String>,
@@ -222,6 +228,7 @@ fn execution(
         requested_here(s.stage) && !matches!(s.state, StageState::Done | StageState::Skipped)
     });
     let mut value = Execution {
+        scope: None,
         run: None,
         operation: None,
         state: "untracked".into(),
@@ -229,6 +236,8 @@ fn execution(
         error: job.and_then(|j| j.last_error.clone()),
         current: None,
         phase: job.map(|j| j.phase),
+        attempts: job.map(|j| j.attempts),
+        max_attempts: job.map(|_| crate::jobs::MAX_PHASE_ATTEMPTS),
         since: None,
         retry_at: None,
         last_signal_at: active.and_then(|s| s.updated_at.clone()),
@@ -495,6 +504,7 @@ pub fn view(session: &Path, job: Option<&Job>, from_link: bool, now: &str) -> Vi
             .unwrap_or(StageStatus {
                 stage,
                 state: StageState::Waiting,
+                disposition: None,
                 started_at: None,
                 ended_at: None,
                 updated_at: None,
@@ -541,6 +551,15 @@ pub fn view(session: &Path, job: Option<&Job>, from_link: bool, now: &str) -> Vi
                 match proof.state {
                     ArtifactState::Ready => {
                         row.state = StageState::Done;
+                        if proof
+                            .at
+                            .as_deref()
+                            .and_then(timestamp)
+                            .zip(queued.as_deref().and_then(timestamp))
+                            .is_some_and(|(saved, enqueued)| saved < enqueued)
+                        {
+                            row.disposition = Some("reused");
+                        }
                         row.note = Some(match &proof.reason {
                             Some(detail) => format!("Артефакт сохранён и проверен · {detail}"),
                             None => "Артефакт сохранён и проверен".into(),
@@ -549,6 +568,9 @@ pub fn view(session: &Path, job: Option<&Job>, from_link: bool, now: &str) -> Vi
                     }
                     ArtifactState::Empty => {
                         row.state = StageState::Skipped;
+                        if stage == Stage::Transcribe {
+                            row.disposition = Some("no_speech");
+                        }
                         row.note = proof.reason.clone();
                         row.ended_at = row.ended_at.or(proof.at.clone());
                     }
@@ -573,6 +595,11 @@ pub fn view(session: &Path, job: Option<&Job>, from_link: bool, now: &str) -> Vi
         } else if !executing && !force_pending {
             if let Some(Ok(files)) = &audio {
                 row.files = files.clone();
+                if job.is_some_and(|j| j.kind == crate::jobs::JobKind::Cook)
+                    && row.started_at.is_none()
+                {
+                    row.disposition = Some("reused");
+                }
                 row.state = StageState::Done;
                 row.note = Some("Звуковая дорожка сохранена и проверена".into());
             } else if row.state == StageState::Done {
@@ -587,6 +614,7 @@ pub fn view(session: &Path, job: Option<&Job>, from_link: bool, now: &str) -> Vi
             && !matches!(row.state, StageState::Done | StageState::Invalid)
         {
             row.state = StageState::Skipped;
+            row.disposition = Some("disabled");
             row.note = Some("Пунктуация выключена для этой записи · без загрузки модели".into());
         }
         if !executing
@@ -594,20 +622,22 @@ pub fn view(session: &Path, job: Option<&Job>, from_link: bool, now: &str) -> Vi
             && !matches!(row.state, StageState::Done | StageState::Invalid)
         {
             row.state = StageState::Skipped;
-            row.note = Some(
-                if stage == Stage::Punctuation {
-                    "Пунктуация выключена для этой записи · без загрузки модели"
-                } else if job.is_some_and(|j| j.follow_settings)
-                    && matches!(stage, Stage::Refine | Stage::Cleanup)
-                {
-                    "Дополнительная очистка запускается вручную"
-                } else if job.is_some_and(|j| j.follow_settings) {
-                    "Отключено в настройках · без вызова LLM"
-                } else {
-                    "Не запрошено в задании · без вызова LLM"
-                }
-                .into(),
-            );
+            let (decision, note) = if stage == Stage::Punctuation {
+                (
+                    "disabled",
+                    "Пунктуация выключена для этой записи · без загрузки модели",
+                )
+            } else if job.is_some_and(|j| j.follow_settings)
+                && matches!(stage, Stage::Refine | Stage::Cleanup)
+            {
+                ("manual", "Дополнительная очистка запускается вручную")
+            } else if job.is_some_and(|j| j.follow_settings) {
+                ("disabled", "Отключено в настройках · без вызова LLM")
+            } else {
+                ("not_requested", "Не запрошено в задании · без вызова LLM")
+            };
+            row.disposition = Some(decision);
+            row.note = Some(note.into());
         }
         if !executing
             && !matches!(
@@ -618,6 +648,7 @@ pub fn view(session: &Path, job: Option<&Job>, from_link: bool, now: &str) -> Vi
             if let Some(job) = job {
                 if !requested(stage, job) {
                     row.state = StageState::Skipped;
+                    row.disposition = Some("not_requested");
                     row.note = Some("Не запрошено в задании · без вызова LLM".into());
                 } else if transcription.state == ArtifactState::Empty
                     && matches!(
@@ -626,6 +657,7 @@ pub fn view(session: &Path, job: Option<&Job>, from_link: bool, now: &str) -> Vi
                     )
                 {
                     row.state = StageState::Skipped;
+                    row.disposition = Some("no_speech");
                     row.note = Some("Нет речи: подтверждено результатом распознавания".into());
                 } else if job.state == JobState::Cancelled {
                     row.state = StageState::Cancelled;
@@ -692,8 +724,8 @@ pub fn view(session: &Path, job: Option<&Job>, from_link: bool, now: &str) -> Vi
         stages.push(row);
     }
     let mut execution = execution(job, &stages, now, coordinator.as_ref());
-    (execution.run, execution.operation) =
-        crate::journal::execution_identity(session, job.and_then(|j| j.execution_id.as_deref()));
+    (execution.run, execution.operation, execution.scope) =
+        crate::journal::execution_context(session, job.and_then(|j| j.execution_id.as_deref()));
     let mut clocks = timing(queued, started, ended, live, now);
     account_timing_with_background(
         &mut clocks,
@@ -923,6 +955,7 @@ mod tests {
                 let row = result.stages.iter().find(|s| s.stage == stage).unwrap();
                 assert_eq!(row.state, StageState::Done, "{phase:?}/{stage:?}");
                 assert_eq!(row.files, ["audio/source.wav"]);
+                assert_eq!(row.disposition, Some("reused"));
                 assert!(
                     row.started_at.is_none(),
                     "artifact proof does not invent a start"
@@ -1047,6 +1080,7 @@ mod tests {
         StageStatus {
             stage,
             state,
+            disposition: None,
             started_at: start.map(str::to_owned),
             ended_at: end.map(str::to_owned),
             updated_at: end.or(start).map(str::to_owned),
@@ -1180,6 +1214,7 @@ mod tests {
             Some(4.0)
         );
         job.state = JobState::Running;
+        job.attempts = 2;
         job.phase_started_at = Some("2026-10-31T00:00:10Z".into());
         stages[1] = status(
             Stage::Summary,
@@ -1190,6 +1225,7 @@ mod tests {
         let state = execution(Some(&job), &stages, "2026-10-31T00:00:15Z", None);
         assert_eq!(state.state, "running");
         assert_eq!(state.current, Some(Stage::Summary));
+        assert_eq!((state.attempts, state.max_attempts), (Some(2), Some(3)));
         assert!(state.next.is_empty());
         job.state = JobState::Failed;
         job.failed_at = timestamp("2026-10-31T00:00:20Z").map(|s| s as u64);
@@ -1283,6 +1319,13 @@ mod tests {
         assert_eq!(result.stages[0].state, StageState::Done);
         for row in &result.stages[1..] {
             assert_eq!(row.state, StageState::Skipped);
+            assert_eq!(
+                row.disposition,
+                Some(match row.stage {
+                    Stage::Refine | Stage::Cleanup => "manual",
+                    _ => "disabled",
+                })
+            );
             assert!(row
                 .note
                 .as_ref()

@@ -896,3 +896,9 @@ Vosk как необязательная возможность, 2026-11-22:
 | Требования | Изменение | Проверка | Граница |
 |---|---|---|---|
 | INV-SETUP-001, SETUP-010 (delta) | [transport/progress, PS/Bash, закреплённый Vosk primary/fallback](../changes/accelerate-model-downloads/tasks.md) | [test-run](../changes/accelerate-model-downloads/evidence/implementation.md): полные ZIP official/mirror с одинаковым SHA; настоящий native download + PS распаковка 63,64 с и повтор 0,21 с; HTTP/PS5/Git Bash/ConPTY 80 и 110 колонок; F:\lv обновлён, bundle и vox setup проверены | Main не sync; новая публичная установка и native Linux/macOS not-run; измерение скорости зависит от сети |
+
+### Ход выбранного запуска в терминале · 2026-12-22
+
+| Требования | Изменение | Проверка | Граница |
+|---|---|---|---|
+| PIPE-024 (delta), PIPE-022 (delta), PIPE-011 | [План, этапы, история и горячие клавиши](../changes/prioritize-current-terminal-run/specs/processing-pipeline/spec.md) | [Проверки на Windows](../changes/prioritize-current-terminal-run/evidence/implementation.md) — 48 core, 4 HTTP, 13 клиентских, 290 терминальных, в том числе 13 PTY | Тестовые данные. Без синхронизации main, аппаратной приёмки, личного архива и отдельного теста mpv. |

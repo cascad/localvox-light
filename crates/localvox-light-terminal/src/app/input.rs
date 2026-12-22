@@ -485,7 +485,7 @@ impl App {
                 } else {
                     self.scroll = self.effective_scroll();
                     if self.is_journal() {
-                        if self.journal.follow {
+                        if self.journal.follow && self.journal.tail_view {
                             self.item = self.selection_len().saturating_sub(1);
                         }
                         self.journal.follow = false;
@@ -506,7 +506,7 @@ impl App {
                 } else {
                     self.scroll = self.effective_scroll();
                     if self.is_journal() {
-                        if self.journal.follow {
+                        if self.journal.follow && self.journal.tail_view {
                             self.item = self.selection_len().saturating_sub(1);
                         }
                         self.journal.follow = false;
@@ -543,6 +543,8 @@ impl App {
                 self.follow_selection = false;
                 if self.is_journal() {
                     self.journal.follow = true;
+                    self.journal.tail_view = true;
+                    self.item = self.selection_len().saturating_sub(1);
                     self.journal.unseen = 0;
                 }
                 if self.is_journal() && self.journal.tail_gap {
@@ -550,6 +552,7 @@ impl App {
                     let collapsed = std::mem::take(&mut self.journal.collapsed);
                     let filter = std::mem::take(&mut self.journal.filter);
                     self.journal = crate::journal::Journal::new();
+                    self.journal.tail_view = true;
                     self.journal.expanded = expanded;
                     self.journal.collapsed = collapsed;
                     self.journal.filter = filter;

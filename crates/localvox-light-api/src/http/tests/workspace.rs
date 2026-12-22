@@ -832,6 +832,7 @@ fn forced_link_recook_keeps_audio_proof_and_only_future_steps_through_http() {
     )
     .unwrap();
     progress::new_run(&dir);
+    localvox_light_core::journal::set_scope(&dir, "import");
     let job = jobs::JobQueue::mutate(root.path(), |queue| {
         assert!(queue.enqueue_recook("recook-plan", true, false, false));
         let job = queue.start_phase(0, &[jobs::JobPhase::Prepare]).unwrap();
@@ -854,10 +855,16 @@ fn forced_link_recook_keeps_audio_proof_and_only_future_steps_through_http() {
         let row = view.stages.iter().find(|s| s.stage == stage).unwrap();
         assert_eq!(row.state, "done");
         assert_eq!(row.files, ["audio/source.wav"]);
+        assert_eq!(row.disposition.as_deref(), Some("reused"));
         assert!(row.started_at.is_none());
     }
     let execution = view.execution.unwrap();
     assert_eq!(execution.current.as_deref(), Some("transcribe"));
+    assert_eq!(execution.scope.as_deref(), Some("import"));
+    assert_eq!(
+        (execution.attempts, execution.max_attempts),
+        (Some(1), Some(3))
+    );
     assert_eq!(execution.next, ["summary"]);
     assert_eq!(
         fs::read(root.path().join("jobs.json")).unwrap(),

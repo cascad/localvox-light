@@ -16,6 +16,8 @@ pub struct Journal {
     pub discarded: usize,
     pub dropped_verbose: u64,
     pub follow: bool,
+    /// End explicitly follows the bottom. A fresh live view starts at the plan.
+    pub tail_view: bool,
     pub unseen: usize,
     pub expanded: HashSet<String>,
     pub collapsed: HashSet<String>,
@@ -32,6 +34,7 @@ pub struct Group {
     pub kind: NodeKind,
     pub depth: usize,
     pub default_open: bool,
+    pub snapshot: bool,
     pub children: usize,
     pub issues: usize,
     pub done: Option<u32>,
@@ -201,6 +204,24 @@ impl Journal {
             if let Some(command) = &e.command {
                 g.command = Some(command.clone());
             }
+            // On a partial page the first running mark may be a heartbeat.
+            // A preceding terminal mark establishes the next attempt boundary.
+            if e.kind == "stage" && e.operation.is_none() {
+                match e.status.as_deref() {
+                    Some("running") if g.status != "running" => {
+                        // Only a server page with its continuation cursor can establish
+                        // that the beginning of the file was actually loaded.
+                        let complete =
+                            !self.after.is_empty() && !self.truncated && self.before.is_none();
+                        g.started_at = (complete || g.ended_at.is_some()).then(|| e.at.clone());
+                        g.ended_at = None;
+                    }
+                    Some("done" | "failed" | "invalid" | "cancelled" | "skipped") => {
+                        g.ended_at = Some(e.at.clone());
+                    }
+                    _ => {}
+                }
+            }
             if e.kind == "operation_start" {
                 g.label = safe_text(&e.label);
                 g.status = "running".into();
@@ -214,7 +235,10 @@ impl Journal {
             if let Some(status) = &e.status {
                 g.status = status.clone();
             }
-            if e.text.is_some() && e.kind != "operation_end" {
+            if e.text.is_some()
+                && (e.kind != "operation_end"
+                    || matches!(e.status.as_deref(), Some("failed" | "invalid")))
+            {
                 g.details.push(e.clone());
             }
             g.at = e.at.clone();

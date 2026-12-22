@@ -2171,6 +2171,107 @@ fn console_vim_keys_select_expand_and_copy_only_the_selected_error() {
 }
 
 #[test]
+fn journal_navigation_and_copy_survive_reordering_and_follow_only_on_end() {
+    let mut app = App {
+        view: View::Archive,
+        tab: Tab::Progress,
+        focus: 2,
+        current: Some("session".into()),
+        viewport: (120, 26),
+        ..Default::default()
+    };
+    let value: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../tests/fixtures/journal-outline.json"
+    ))
+    .unwrap();
+    app.progress = serde_json::from_value(value["progress"].clone()).unwrap();
+    app.journal.entries = serde_json::from_value(value["events"].clone()).unwrap();
+    let press = |a: &mut App, code| a.key(KeyEvent::new(code, KeyModifiers::NONE));
+    let selected = |a: &App| a.journal_groups()[a.item].id.clone();
+    assert!(app.journal.follow && !app.journal.tail_view);
+    assert_eq!(app.effective_scroll(), 0);
+    press(&mut app, KeyCode::Char('j'));
+    assert_eq!(app.journal_groups()[app.item].stage, "transcribe");
+    press(&mut app, KeyCode::Down);
+    assert_eq!(app.journal_groups()[app.item].stage, "punctuation");
+    press(&mut app, KeyCode::Up);
+    press(&mut app, KeyCode::Char('k'));
+    assert_eq!(app.item, 0);
+    press(&mut app, KeyCode::Char('о')); // j on the Russian layout
+    assert_eq!(app.journal_groups()[app.item].stage, "transcribe");
+    press(&mut app, KeyCode::Char('л')); // k
+    assert_eq!(app.item, 0);
+    for _ in 0..5 {
+        press(&mut app, KeyCode::Char('j'));
+    }
+    press(&mut app, KeyCode::Enter);
+    let summary = selected(&app);
+    assert!(app.journal.expanded.contains(&summary));
+    press(&mut app, KeyCode::Left);
+    assert!(app.journal.collapsed.contains(&summary));
+    press(&mut app, KeyCode::Right);
+    press(&mut app, KeyCode::Down);
+    let target = selected(&app);
+    assert_eq!(target, "final-run/answer");
+    let mut changed = app.progress.clone();
+    changed.stages.insert(
+        0,
+        localvox_light_client::StageStatus {
+            stage: "download".into(),
+            state: "done".into(),
+            ..Default::default()
+        },
+    );
+    let old = app.item;
+    app.apply(Response {
+        id: 8,
+        epoch: app.epoch,
+        resource: Resource::Progress,
+        result: Ok(Data::Progress(changed)),
+    });
+    assert_eq!(app.item, old + 1);
+    assert_eq!(selected(&app), target);
+    press(&mut app, KeyCode::Char('y'));
+    assert!(
+        matches!(app.effects.last(), Some((_,Task::Copy(s))) if s.contains("final-run/answer"))
+    );
+    let (resource, _) = app.effects.pop().unwrap();
+    app.apply(Response {
+        id: 9,
+        epoch: app.epoch,
+        resource,
+        result: Ok(Data::Reply(Reply::default())),
+    });
+    app.key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL));
+    assert!(
+        matches!(app.effects.last(), Some((_,Task::Copy(s))) if s.contains("final-run/answer") && !s.contains("early-failed"))
+    );
+    press(&mut app, KeyCode::Char('I'));
+    assert!(app.metadata_open);
+    press(&mut app, KeyCode::Char('I'));
+    press(&mut app, KeyCode::Home);
+    assert_eq!(app.item, 0);
+    press(&mut app, KeyCode::PageDown);
+    assert!(app.effective_scroll() > 0);
+    press(&mut app, KeyCode::PageUp);
+    assert_eq!(app.effective_scroll(), 0);
+    press(&mut app, KeyCode::End);
+    assert!(app.journal.follow && app.journal.tail_view);
+    assert_eq!(app.item + 1, app.journal_groups().len());
+    app.journal.before = Some("older".into());
+    press(&mut app, KeyCode::Char('o'));
+    assert!(
+        matches!(app.effects.last(), Some((_,Task::Journal(session,None,Some(cursor)))) if session=="session" && cursor=="older")
+    );
+    press(&mut app, KeyCode::F(12));
+    assert!(app.console.open);
+    press(&mut app, KeyCode::F(12));
+    assert!(!app.console.open);
+    press(&mut app, KeyCode::Char('/'));
+    assert!(app.form.is_some());
+}
+
+#[test]
 fn journal_vim_keys_copy_the_selected_group_and_leave_filter_input_alone() {
     let mut app = App::default();
     app.view = View::Archive;

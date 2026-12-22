@@ -427,11 +427,13 @@
       {
         "stage": "refine",
         "state": "skipped",
+        "disposition": "manual",
         "note": "Дополнительная очистка запускается вручную"
       },
       {
         "stage": "cleanup",
         "state": "skipped",
+        "disposition": "manual",
         "note": "Дополнительная очистка запускается вручную"
       },
       {
