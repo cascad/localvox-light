@@ -37,6 +37,55 @@ irm https://github.com/cascad/localvox-light/releases/latest/download/install.ps
 curl -fsSL https://github.com/cascad/localvox-light/releases/latest/download/install.sh | bash
 ```
 
+### Запуск из репозитория
+
+Выполняй команды из корня клона. Для сборки нужны Rust через rustup и Node.js с npm.
+На Windows также нужны MSVC Build Tools. Если LocalVox уже работает, заверши его
+через F2 → «Завершить LocalVox» → Ctrl+S, чтобы клиент подключился к свежей сборке.
+
+**Windows — PowerShell.** Подготовка после клонирования:
+
+```powershell
+.\scripts\setup-vosk.ps1
+.\scripts\fetch-models.ps1 -RequiredOnly
+npm --prefix ui ci
+npm --prefix ui run build
+```
+
+Для запуска выбери одну команду. Скрипт пересоберёт демон и обработчик:
+
+```powershell
+.\scripts\run.ps1 -Tui      # терминальный интерфейс
+.\scripts\run.ps1 -Desktop  # окно приложения
+.\scripts\run.ps1           # демон и интерфейс в браузере
+```
+
+**macOS / Linux — Bash.** Для загрузки моделей нужны `curl`, `jq` и `unzip`.
+На Debian/Ubuntu для сборки также нужны `libasound2-dev` и `pkg-config`.
+
+```bash
+bash scripts/setup-vosk.sh &&
+bash scripts/fetch-models.sh --required-only &&
+npm --prefix ui ci &&
+npm --prefix ui run build
+```
+
+Собрать демон, обработчик и TUI и запустить терминальный интерфейс:
+
+```bash
+cargo build --locked --release \
+  -p localvox-light -p localvox-light-asr -p localvox-light-terminal \
+  --bin localvox-light --bin localvox-process --bin vox --bin localvox-tui &&
+cargo run --locked --release -p localvox-light-terminal --bin vox
+```
+
+Для браузера после той же сборки выполни
+`cargo run --locked --release -p localvox-light -- --daemon` и открой
+**http://127.0.0.1:3017/**. Если уже настроены пути к моделям или нужны
+дополнительные компоненты, см. [сборку и разработку](docs/development.md).
+
+### Настройка готового комплекта
+
 «Установить всё необходимое» подготовит распознавание,
 сводки с локальной Ollama, разметку говорящих, загрузку ссылок и плеер.
 Для расшифровки используется GigaAM (≈215 МБ). Vosk (≈1,9 ГБ) нужен только
