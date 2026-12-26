@@ -824,6 +824,191 @@ fn publishing_reuses_unchanged_files_and_preserves_private_configuration() {
 }
 
 #[test]
+fn program_update_preserves_user_bytes_and_retries_with_a_previous_manifest() {
+    let temp = tempfile::tempdir().unwrap();
+    let staging = temp.path().join("staging");
+    let source = staging.join("bundle");
+    let home = temp.path().join("private home");
+    let destination = temp.path().join("LocalVox с пробелами");
+    let worker = bundle::executable("localvox-process");
+    let vox = bundle::executable("vox");
+    fixture_bundle(&destination);
+    fixture_bundle(&source);
+    put(&source.join(&worker), b"new worker");
+    put(&source.join(&vox), b"new vox");
+    manifest(&source);
+    let set_tag = |folder: &Path, tag: &str| {
+        let path = folder.join("bundle.json");
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        data["release_tag"] = tag.into();
+        put(&path, &serde_json::to_vec(&data).unwrap());
+    };
+    set_tag(&source, "v9.8.7");
+    set_tag(&destination, "v9.8.6");
+
+    let user_files: [(&str, &[u8]); 6] = [
+        (".env", b"# private\r\nCUSTOM=':\\data path'\r\n"),
+        ("localvox-light-config.json", b"devices"),
+        ("slots.toml", b"slots"),
+        ("archive/sessions/recording.wav", b"recording"),
+        ("models/user/model.onnx", b"model"),
+        ("tools/mpv/portable_config/mpv.conf", b"player"),
+    ];
+    for (name, data) in user_files {
+        put(&destination.join(name), data);
+    }
+    let env_modified = destination
+        .join(".env")
+        .metadata()
+        .unwrap()
+        .modified()
+        .unwrap();
+    let before_manifest = std::fs::read(destination.join("bundle.json")).unwrap();
+    let run = |tag: &str, version: &str| {
+        bundle::update_program(
+            &source,
+            &destination,
+            &staging,
+            tag,
+            Some(&semver::Version::parse(version).unwrap()),
+        )
+    };
+
+    assert!(
+        run("v9.8.8", "9.8.6").is_err(),
+        "verified bundle must match the requested tag"
+    );
+    run("v9.8.7", "9.9.0").unwrap();
+    assert_eq!(
+        std::fs::read(destination.join(&worker)).unwrap(),
+        b"binary fixture"
+    );
+
+    put(&destination.join(".localvox-program.lock"), b"");
+    let lease = std::fs::File::open(destination.join(".localvox-program.lock")).unwrap();
+    lease.try_lock_shared().unwrap();
+    assert!(run("v9.8.7", "9.8.6")
+        .unwrap_err()
+        .to_string()
+        .contains("ещё работает"));
+    drop(lease);
+
+    put(
+        &destination.join(".env.defaults"),
+        b"user-customized preset",
+    );
+    let error = run("v9.8.7", "9.8.6").unwrap_err();
+    assert!(error.to_string().contains(".env.defaults"), "{error:#}");
+    assert_eq!(
+        std::fs::read(destination.join(&vox)).unwrap(),
+        b"binary fixture"
+    );
+    assert_eq!(
+        std::fs::read(destination.join("bundle.json")).unwrap(),
+        before_manifest
+    );
+    assert_eq!(
+        std::fs::read(destination.join(".env.defaults")).unwrap(),
+        b"user-customized preset"
+    );
+    put(&destination.join(".env.defaults"), b"{}");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Share reads and writes but refuse replacing the existing image,
+        // as a live process would. The worker is published before vox.
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(destination.join(&vox))
+            .unwrap();
+        let error = run("v9.8.7", "9.8.6").unwrap_err();
+        assert!(error.to_string().contains(&vox), "{error:#}");
+        assert_eq!(
+            std::fs::read(destination.join(&worker)).unwrap(),
+            b"binary fixture"
+        );
+        assert_eq!(
+            std::fs::read(destination.join("bundle.json")).unwrap(),
+            before_manifest
+        );
+        drop(locked);
+    }
+    put(&destination.join(&worker), b"new worker"); // A previous attempt already replaced it.
+
+    let installer = source.join(bundle::executable("localvox-install"));
+    std::fs::copy(env!("CARGO_BIN_EXE_localvox-install"), &installer).unwrap();
+    #[cfg(windows)]
+    for name in [
+        "libvosk.dll",
+        "libgcc_s_seh-1.dll",
+        "libstdc++-6.dll",
+        "libwinpthread-1.dll",
+    ] {
+        let built = Path::new(env!("CARGO_BIN_EXE_localvox-install"))
+            .parent()
+            .unwrap()
+            .join(name);
+        std::fs::copy(built, source.join(name)).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        let name = if cfg!(target_os = "macos") {
+            "libvosk.dylib"
+        } else {
+            "libvosk.so"
+        };
+        let built = Path::new(env!("CARGO_BIN_EXE_localvox-install"))
+            .parent()
+            .unwrap()
+            .join(name);
+        std::fs::copy(built, source.join(name)).unwrap();
+    }
+    manifest(&source);
+    set_tag(&source, "v9.8.7");
+    let output = std::process::Command::new(&installer)
+        .args([
+            "--program-update",
+            "v9.8.7",
+            "--running-version",
+            "9.8.6",
+            "--install-dir",
+        ])
+        .arg(&destination)
+        .arg("--staging-root")
+        .arg(&staging)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(std::fs::read(destination.join(&vox)).unwrap(), b"new vox");
+    Bundle::read(&destination).unwrap();
+    run("v9.8.7", "9.8.7").unwrap();
+    for (name, data) in user_files {
+        assert_eq!(std::fs::read(destination.join(name)).unwrap(), data);
+    }
+    assert_eq!(
+        destination
+            .join(".env")
+            .metadata()
+            .unwrap()
+            .modified()
+            .unwrap(),
+        env_modified
+    );
+    assert!(
+        !home.exists(),
+        "updating never registers the shell or installation path"
+    );
+    assert!(
+        !destination.join("cache/installation.pending.json").exists(),
+        "no wizard state"
+    );
+}
+
+#[test]
 fn missing_config_is_normal_but_bad_syntax_is_rejected_without_exposing_values() {
     let temp = tempfile::tempdir().unwrap();
     assert!(!install::configuration(temp.path()).unwrap().2);

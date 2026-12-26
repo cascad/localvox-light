@@ -309,6 +309,32 @@ exit $LASTEXITCODE
         self.assertEqual(self.requests[len(before):], ['/releases/latest', '/releases/tag/v9.8.7'],
                          'same release needs only metadata, not another archive')
 
+    def test_program_only_dispatches_staged_updater_and_skips_current_bundle(self):
+        shells = (['ps'] if PS else []) + (['bash'] if BASH and Path(BASH).is_file() else [])
+        if not shells:
+            self.skipTest('PowerShell or Bash required')
+        for shell in shells:
+            with self.subTest(shell=shell):
+                self.release['tag'] = 'v9.8.7'
+                target = 'x86_64-pc-windows-msvc' if shell == 'ps' else 'x86_64-unknown-linux-gnu'
+                flags = ['-ProgramOnly', '-RunningVersion'] if shell == 'ps' else ['--program-only', '--running-version']
+                self.install.mkdir(exist_ok=True)
+                (self.install / 'bundle.json').write_text('{}', encoding='utf-8')
+                (self.install / 'fixture-tag').write_text('v9.8.6', encoding='utf-8')
+                self.log.unlink(missing_ok=True)
+                self.archive(target)
+                result = self.run_bootstrap(shell, *flags, '9.8.6')
+                self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+                launched = self.log.read_text().splitlines()
+                self.assertIn('--program-update', launched)
+                self.assertEqual(launched[launched.index('--program-update') + 1], 'v9.8.7')
+                self.assertEqual(launched[launched.index('--running-version') + 1], '9.8.6')
+                before = len(self.requests)
+                result = self.run_bootstrap(shell, *flags, '9.8.7')
+                self.assertEqual(result.returncode, 0, result.stderr.decode(errors='replace'))
+                self.assertEqual(self.requests[before:], ['/releases/latest', '/releases/tag/v9.8.7'])
+                self.assertEqual(self.log.read_text().splitlines(), launched)
+
     def test_ordinary_retry_updates_old_identity_and_preserves_newer_installation(self):
         shells = (['ps'] if PS else []) + (['bash'] if os.getenv('LOCALVOX_TEST_PTY_RUNNER') else [])
         if not shells:

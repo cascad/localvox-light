@@ -1,6 +1,8 @@
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use std::{net::SocketAddr, path::Path};
 
+mod update;
+
 #[derive(Parser)]
 #[command(
     name = "localvox-tui",
@@ -43,6 +45,8 @@ enum Maintenance {
         #[arg(long)]
         check: bool,
     },
+    /// Update the installed program and keep user configuration and data.
+    Update,
 }
 
 fn setup_command(install: &Path, check: bool) -> anyhow::Result<std::process::Command> {
@@ -68,7 +72,9 @@ pub fn run(vox: bool) -> anyhow::Result<()> {
     let install = executable
         .parent()
         .ok_or_else(|| anyhow::anyhow!("Нет каталога установки"))?;
-    let maintenance = std::env::args_os().nth(1).is_some_and(|a| a == "setup")
+    let maintenance = std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == "setup" || a == "update")
         || std::env::args_os().skip(1).any(|a| {
             matches!(
                 a.to_str(),
@@ -85,11 +91,17 @@ pub fn run(vox: bool) -> anyhow::Result<()> {
             .name(if vox { "vox" } else { "localvox-tui" })
             .get_matches(),
     )?;
-    if let Some(Maintenance::Setup { check }) = cli.command {
-        let status = setup_command(install, check)?.status()?;
-        // Doctor's 0/1/2 are meaningful; do not turn a warning into a generic
-        // launcher failure or repeat diagnostics already printed by the wizard.
-        std::process::exit(status.code().unwrap_or(1));
+    match cli.command {
+        Some(Maintenance::Setup { check }) => {
+            let status = setup_command(install, check)?.status()?;
+            // Doctor's 0/1/2 are meaningful.
+            std::process::exit(status.code().unwrap_or(1));
+        }
+        Some(Maintenance::Update) => {
+            anyhow::ensure!(vox, "Для обновления запустите vox update");
+            return update::run(install);
+        }
+        None => {}
     }
     if cli.install_command || cli.check_command {
         let result = if cli.install_command {

@@ -196,6 +196,7 @@ fn main() -> Result<()> {
         );
     }
 
+    let _program_lease = localvox_light::setup::bundle::hold_runtime()?;
     init_tracing(cli.debug, cli.tui);
 
     // Read-only model availability in the HTTP API must resolve the same explicit

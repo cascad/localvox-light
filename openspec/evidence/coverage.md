@@ -1,5 +1,11 @@
 # Покрытие требований и состояние реализации
 
+Обновление программы, 2026-12-26 (delta):
+
+| Требование | Код / delta | Проверка |
+|---|---|---|
+| SETUP-013 | [delta](../changes/add-vox-program-update/specs/installation-models/spec.md), [команда](../../crates/localvox-light-terminal/src/entry/update.rs), [установщик](../../crates/localvox-light/src/setup/bundle.rs) | [Windows handoff, сохранение данных, отказ, откат и повтор](../changes/add-vox-program-update/evidence/implementation.md); native Mac/Linux и обновление до нового публичного релиза not-run |
+
 Управление записью и выбор настроек, 2026-11-27 (delta):
 
 | Требование | Код / delta | Проверка |

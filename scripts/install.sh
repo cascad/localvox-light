@@ -2,12 +2,13 @@
 # One-command bootstrap. No Rust, Node, Python or jq is required.
 main() (
  set -euo pipefail
- local RELEASE_BASE='https://github.com/cascad/localvox-light' TAG=latest INSTALL='' UPDATE=0 CHECK=0 NO_PATH=0
+ local RELEASE_BASE='https://github.com/cascad/localvox-light' TAG=latest INSTALL='' UPDATE=0 CHECK=0 NO_PATH=0 PROGRAM_ONLY=0 RUNNING_VERSION=''
  while [[ $# -gt 0 ]]; do
   case "$1" in
    --install-dir) INSTALL="$2"; shift 2;; --tag) TAG="$2"; shift 2;;
    --release-base) RELEASE_BASE="${2%/}"; shift 2;; --update) UPDATE=1; shift;;
    --check) CHECK=1; shift;; --no-path-update) NO_PATH=1; shift;;
+   --program-only) PROGRAM_ONLY=1; shift;; --running-version) RUNNING_VERSION="$2"; shift 2;;
    -h|--help) echo 'install.sh [--install-dir PATH] [--tag vX.Y.Z] [--update] [--check] [--no-path-update]'; return;;
    *) echo "Unknown argument: $1" >&2; return 2;;
   esac
@@ -34,6 +35,9 @@ main() (
  [[ "$INSTALL" = /* ]] || INSTALL="$PWD/$INSTALL"
  local OPTIONS=(--install-dir "$INSTALL")
  [[ "$NO_PATH" = 0 ]] || OPTIONS+=(--no-path-update)
+ if [[ "$PROGRAM_ONLY" = 1 && ! -f "$INSTALL/bundle.json" ]]; then
+  echo 'No installed LocalVox bundle in the requested directory.' >&2; return 2
+ fi
  if [[ "$CHECK" = 1 ]]; then
   [[ -x "$INSTALL/localvox-install" ]] || { echo 'LocalVox is not installed.'; return 2; }
   "$INSTALL/localvox-install" "${OPTIONS[@]}" --check
@@ -56,11 +60,15 @@ main() (
  [[ "$TAG" =~ ^v[0-9][A-Za-z0-9._-]*$ ]] || { echo 'Invalid release tag' >&2; return 2; }
  if [[ "$UPDATE" = 0 && -x "$INSTALL/localvox-install" ]]; then
   local state=0
-  "$INSTALL/localvox-install" --bundle-check --release-tag "$TAG" --install-dir "$INSTALL" 2>/dev/null || state=$?
+  local BUNDLE_CHECK=(--bundle-check --release-tag "$TAG" --install-dir "$INSTALL")
+  if [[ "$PROGRAM_ONLY" = 1 && -n "$RUNNING_VERSION" ]]; then BUNDLE_CHECK+=(--running-version "$RUNNING_VERSION"); fi
+  "$INSTALL/localvox-install" "${BUNDLE_CHECK[@]}" 2>/dev/null || state=$?
   if [[ "$state" = 0 || ( "$state" = 3 && "$LATEST_REQUESTED" = 1 ) ]]; then
    if [[ "$state" = 3 ]]; then echo "Installed LocalVox is newer than $TAG; download skipped."
    else echo "LocalVox $TAG is verified and current; download skipped."; fi
-   "$INSTALL/localvox-install" "${OPTIONS[@]}" </dev/tty
+   if [[ "$PROGRAM_ONLY" = 0 ]]; then
+    "$INSTALL/localvox-install" "${OPTIONS[@]}" </dev/tty
+   fi
    return
   fi
  fi
@@ -146,6 +154,12 @@ main() (
  mkdir "$WORK/bundle"
  tar -xzf "$WORK/$NAME.part" -C "$WORK/bundle"
  [[ -x "$WORK/bundle/localvox-install" && -f "$WORK/bundle/$NATIVE" && -f "$WORK/bundle/bundle.json" ]] || { echo 'Incomplete release; choose a complete newer release.' >&2; return 1; }
- "$WORK/bundle/localvox-install" "${OPTIONS[@]}" --staging-root "$WORK" </dev/tty
+ if [[ "$PROGRAM_ONLY" = 1 ]]; then
+  OPTIONS+=(--program-update "$TAG")
+  [[ -z "$RUNNING_VERSION" ]] || OPTIONS+=(--running-version "$RUNNING_VERSION")
+  "$WORK/bundle/localvox-install" "${OPTIONS[@]}" --staging-root "$WORK"
+ else
+  "$WORK/bundle/localvox-install" "${OPTIONS[@]}" --staging-root "$WORK" </dev/tty
+ fi
 )
 main "$@"

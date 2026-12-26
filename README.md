@@ -37,6 +37,20 @@ irm https://github.com/cascad/localvox-light/releases/latest/download/install.ps
 curl -fsSL https://github.com/cascad/localvox-light/releases/latest/download/install.sh | bash
 ```
 
+### Обновление установленного LocalVox
+
+Заверши LocalVox через F2 → «Завершить LocalVox» → Ctrl+S и закрой окно приложения.
+Затем в терминале:
+
+```text
+vox update
+```
+
+Команда устанавливает новую опубликованную версию в ту же папку без мастера.
+Твой `.env`, архив, модели и остальные пользовательские файлы сохраняются.
+Если установленный `vox` ещё не знает команду `update`, повтори однострочник выше
+и выбери «Сохранить текущий набор».
+
 ### Запуск из репозитория
 
 Выполняй команды из корня клона. Для сборки нужны Rust через rustup и Node.js с npm.

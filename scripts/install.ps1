@@ -6,7 +6,9 @@ param(
     [string]$ReleaseBase = 'https://github.com/cascad/localvox-light',
     [switch]$Update,
     [switch]$Check,
-    [switch]$NoPathUpdate
+    [switch]$NoPathUpdate,
+    [switch]$ProgramOnly,
+    [string]$RunningVersion
 )
 $ErrorActionPreference = 'Stop'
 # PS7 may inherit forced ANSI styling from a host/CI. Keep redirected failures
@@ -34,6 +36,9 @@ if ($architecture -ne 'AMD64') { throw "Unsupported Windows architecture: $archi
 $options = @('--install-dir', $InstallDir)
 if ($NoPathUpdate) { $options += '--no-path-update' }
 $installed = Join-Path $InstallDir 'localvox-install.exe'
+if ($ProgramOnly -and -not (Test-Path -LiteralPath (Join-Path $InstallDir 'bundle.json') -PathType Leaf)) {
+    throw 'No installed LocalVox bundle in the requested directory.'
+}
 
 # Scope native error dialogs to this bootstrap and its children, never a system setting.
 if (-not ('LocalVoxBootstrap.NativeErrors' -as [type])) {
@@ -62,12 +67,16 @@ try {
     if ($Tag -notmatch '^v[0-9][A-Za-z0-9._-]*$') { throw 'Invalid release tag' }
     if (-not $Update -and (Test-Path -LiteralPath $installed -PathType Leaf)) {
         $state = 2
-        try { & $installed --bundle-check --release-tag $Tag --install-dir $InstallDir 2>$null; $state = $LASTEXITCODE } catch { $state = 2 }
+        $checkOptions = @('--bundle-check', '--release-tag', $Tag, '--install-dir', $InstallDir)
+        if ($ProgramOnly -and $RunningVersion) { $checkOptions += @('--running-version', $RunningVersion) }
+        try { & $installed @checkOptions 2>$null; $state = $LASTEXITCODE } catch { $state = 2 }
         if ($state -eq 0 -or ($state -eq 3 -and $latestRequested)) {
             if ($state -eq 3) { Write-Host "Installed LocalVox is newer than $Tag; download skipped." }
             else { Write-Host "LocalVox $Tag is verified and current; download skipped." }
-            & $installed @options
-            if ($LASTEXITCODE -ne 0) { throw "LocalVox setup failed ($LASTEXITCODE)" }
+            if (-not $ProgramOnly) {
+                & $installed @options
+                if ($LASTEXITCODE -ne 0) { throw "LocalVox setup failed ($LASTEXITCODE)" }
+            }
             return
         }
     }
@@ -178,7 +187,12 @@ try {
     foreach ($file in @('localvox-install.exe','bundle.json','libvosk.dll','libgcc_s_seh-1.dll','libstdc++-6.dll','libwinpthread-1.dll')) {
         if (-not (Test-Path -LiteralPath (Join-Path $bundle $file) -PathType Leaf)) { throw "Incomplete release: $file. Select a complete newer release." }
     }
+    if ($ProgramOnly) {
+        $options += @('--program-update', $Tag)
+        if ($RunningVersion) { $options += @('--running-version', $RunningVersion) }
+    }
     & (Join-Path $bundle 'localvox-install.exe') @options --staging-root $scratch
+    if ($ProgramOnly -and $LASTEXITCODE -ne 0) { throw "LocalVox update failed ($LASTEXITCODE)." }
     if ($LASTEXITCODE -ne 0) { throw "LocalVox setup failed ($LASTEXITCODE). Completed models are preserved; run this command again." }
 } finally {
     [void][LocalVoxBootstrap.NativeErrors]::SetErrorMode($previousErrorMode)

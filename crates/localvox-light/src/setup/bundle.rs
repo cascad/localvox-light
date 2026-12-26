@@ -3,10 +3,12 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
-    io::Read,
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions, TryLockError},
+    io::{ErrorKind, Read},
     path::{Component, Path, PathBuf},
 };
+use tempfile::NamedTempFile;
 
 #[derive(Deserialize)]
 struct Member {
@@ -85,7 +87,11 @@ fn checked(root: &Path, name: &str) -> Result<PathBuf> {
     anyhow::ensure!(
         !name.is_empty()
             && !name.contains(['\\', ':'])
-            && name != ".env"
+            && name.split('/').all(|part| {
+                !part.is_empty()
+                    && !part.ends_with(['.', ' '])
+                    && !part.eq_ignore_ascii_case(".env")
+            })
             && relative
                 .components()
                 .all(|c| matches!(c, Component::Normal(_))),
@@ -129,7 +135,13 @@ impl Bundle {
     }
 
     pub fn read(root: &Path) -> Result<Self> {
-        let data = std::fs::read(root.join("bundle.json"))
+        let bundle = Self::manifest(root)?;
+        bundle.verify(root)?;
+        Ok(bundle)
+    }
+
+    fn manifest(root: &Path) -> Result<Self> {
+        let data = std::fs::read(checked(root, "bundle.json")?)
             .context("Не найден манифест полного комплекта")?;
         let bundle: Self = serde_json::from_slice(&data).context("Повреждён bundle.json")?;
         anyhow::ensure!(
@@ -140,7 +152,9 @@ impl Bundle {
         for member in &bundle.files {
             checked(root, &member.name)?;
             anyhow::ensure!(
-                names.insert(member.name.as_str()),
+                !member.name.eq_ignore_ascii_case("bundle.json")
+                    && !member.name.eq_ignore_ascii_case(RUNTIME_LOCK)
+                    && names.insert(member.name.as_str()),
                 "Повтор файла в комплекте"
             );
             anyhow::ensure!(
@@ -186,7 +200,6 @@ impl Bundle {
                 anyhow::ensure!(names.contains(name), "Неполный комплект: {name}");
             }
         }
-        bundle.verify(root)?;
         Ok(bundle)
     }
 
@@ -225,13 +238,197 @@ impl Bundle {
             if to.is_file() && digest(&from)? == digest(&to)? {
                 continue;
             }
-            let parent = to.parent().context("Папка файла комплекта")?;
-            std::fs::create_dir_all(parent)?;
-            let staged = tempfile::NamedTempFile::new_in(parent)?;
-            std::fs::copy(from, staged.path())?;
-            staged.as_file().sync_all()?;
+            let staged = stage(&from, &to)?;
             staged.persist(&to).map_err(|e| e.error).with_context(|| format!("Не удалось обновить {}. Закройте запущенные приложения LocalVox и повторите мастер.", to.display()))?;
         }
         Ok(())
     }
+}
+
+const RUNTIME_LOCK: &str = ".localvox-program.lock";
+
+fn runtime_lock(root: &Path) -> Result<File> {
+    let path = checked(root, RUNTIME_LOCK)?;
+    Ok(OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?)
+}
+
+/// Keep the daemon and publication of its program files mutually exclusive.
+pub fn hold_runtime() -> Result<Option<File>> {
+    let exe = std::env::current_exe()?;
+    let root = exe.parent().context("Не найдена папка программы")?;
+    if !root.join("bundle.json").is_file() {
+        return Ok(None);
+    }
+    let lock = match runtime_lock(root) {
+        Ok(file) => file,
+        // A read-only installation can still run. The same access restrictions
+        // prevent the updater from acquiring the exclusive write lease.
+        Err(error)
+            if error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+                matches!(
+                    e.kind(),
+                    ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+                )
+            }) =>
+        {
+            return Ok(None);
+        }
+        Err(error) => return Err(error),
+    };
+    match lock.try_lock_shared() {
+        Ok(()) => Ok(Some(lock)),
+        Err(TryLockError::WouldBlock) => {
+            anyhow::bail!("LocalVox обновляется. Повторите запуск после завершения.")
+        }
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+pub fn update_program(
+    source: &Path,
+    destination: &Path,
+    staging: &Path,
+    offered: &str,
+    running: Option<&semver::Version>,
+) -> Result<()> {
+    let source = source.canonicalize()?;
+    let staging = staging.canonicalize()?;
+    let destination = destination.canonicalize()?;
+    anyhow::ensure!(
+        source.starts_with(&staging) && !destination.starts_with(&staging),
+        "Обновление требует отдельную папку для загруженного комплекта"
+    );
+    let offered_version =
+        semver::Version::parse(offered.strip_prefix('v').context("Неверный тег релиза")?)?;
+    let incoming = Bundle::read(&source)?;
+    anyhow::ensure!(
+        incoming.release_tag.as_deref() == Some(offered),
+        "Тег комплекта не совпадает с опубликованным релизом {offered}"
+    );
+    let setup = checked(&destination, "cache/setup/.localvox.lock")?;
+    let _installer = localvox_light_core::session::try_instance_lock(setup.parent().unwrap())?
+        .context("Другой установщик уже работает с этой папкой")?;
+    let installed = Bundle::manifest(&destination)?;
+    if installed.release_state(offered) == ReleaseState::InstalledNewer
+        || running.is_some_and(|v| v.cmp_precedence(&offered_version).is_gt())
+    {
+        println!("Установленная версия LocalVox новее {offered}.");
+        return Ok(());
+    }
+    if installed.release_state(offered) == ReleaseState::Current
+        && installed.verify(&destination).is_ok()
+    {
+        println!("LocalVox {offered} уже установлен.");
+        return Ok(());
+    }
+    let lock = runtime_lock(&destination)?;
+    match lock.try_lock() {
+        Ok(()) => {}
+        Err(TryLockError::WouldBlock) => {
+            anyhow::bail!("LocalVox ещё работает. Завершите приложение и повторите vox update.");
+        }
+        Err(TryLockError::Error(error)) => return Err(error.into()),
+    }
+    publish_update(&incoming, &installed, &source, &destination)?;
+    println!("LocalVox обновлён до {offered}. Запуск: vox");
+    Ok(())
+}
+
+fn stage(source: &Path, destination: &Path) -> Result<NamedTempFile> {
+    let parent = destination.parent().context("Папка файла комплекта")?;
+    fs::create_dir_all(parent)?;
+    let staged = NamedTempFile::new_in(parent)?;
+    fs::copy(source, staged.path())?;
+    staged.as_file().sync_all()?;
+    Ok(staged)
+}
+
+fn publish_update(
+    incoming: &Bundle,
+    installed: &Bundle,
+    source: &Path,
+    destination: &Path,
+) -> Result<()> {
+    let old: BTreeMap<_, _> = installed
+        .files
+        .iter()
+        .map(|m| (m.name.as_str(), m))
+        .collect();
+    let vox = executable("vox");
+    // Keep vox usable for a retry if the operation is interrupted. The bundle
+    // identity changes only after every member has been published.
+    let members = incoming
+        .files
+        .iter()
+        .filter(|m| m.name != vox)
+        .chain(incoming.files.iter().filter(|m| m.name == vox));
+    let mut changes = Vec::new();
+    for member in members {
+        let to = checked(destination, &member.name)?;
+        let exists = match fs::metadata(&to) {
+            Ok(meta) if meta.is_file() => {
+                let hash = digest(&to)?;
+                if hash.eq_ignore_ascii_case(&member.sha256) {
+                    continue;
+                }
+                anyhow::ensure!(
+                    old.get(member.name.as_str())
+                        .is_some_and(|m| hash.eq_ignore_ascii_case(&m.sha256)),
+                    "Обновление остановлено: файл отличается от поставки: {}",
+                    to.display()
+                );
+                true
+            }
+            Ok(_) => anyhow::bail!("Путь обновления занят: {}", to.display()),
+            Err(error) if error.kind() == ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        changes.push((source.join(&member.name), to, exists));
+    }
+    changes.push((
+        source.join("bundle.json"),
+        checked(destination, "bundle.json")?,
+        true,
+    ));
+    let prepared = changes
+        .into_iter()
+        .map(|(from, to, exists)| {
+            let replacement = stage(&from, &to)?;
+            let backup = exists.then(|| stage(&to, &to)).transpose()?;
+            Ok((to, replacement, backup))
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let mut replaced: Vec<(PathBuf, Option<NamedTempFile>)> = Vec::new();
+    for (to, replacement, backup) in prepared {
+        if let Err(error) = replacement.persist(&to) {
+            let mut rollback_errors = Vec::new();
+            for (path, backup) in replaced.into_iter().rev() {
+                let result = match backup {
+                    Some(file) => file.persist(&path).map(|_| ()).map_err(|e| e.error),
+                    None => fs::remove_file(&path),
+                };
+                if let Err(error) = result {
+                    rollback_errors.push(format!("{}: {error}", path.display()));
+                }
+            }
+            return Err(error.error).with_context(|| {
+                let mut message = format!(
+                    "Не удалось обновить {}. Закройте LocalVox и повторите vox update.",
+                    to.display()
+                );
+                if !rollback_errors.is_empty() {
+                    message.push_str(&format!(" Ошибки отката: {}", rollback_errors.join(", ")));
+                }
+                message
+            });
+        }
+        replaced.push((to, backup));
+    }
+    Ok(())
 }
