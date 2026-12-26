@@ -267,6 +267,8 @@ fn shared_workspace_fixture() {
     let mut screen = vt100::Parser::new(36, 120, 0);
     let mut produced = false;
     let mut reading = false;
+    let narrow_frame = format!("+{}+", "-".repeat(78));
+    let mut notes_requested = false;
     let mut reconnecting = false;
     let mut reconnect_submitted = false;
     let mut opening = false;
@@ -318,6 +320,12 @@ fn shared_workspace_fixture() {
         {
             reading = true;
             trace_step("terminal read summary");
+            // Keep both clients open on the same archive. Keyboard navigation
+            // opens the actual notes delivered by the browser, without a mock.
+            assert!(
+                screen.screen().contents().contains("> Разделы"),
+                "entry starts in the sections menu"
+            );
             pair.master
                 .resize(PtySize {
                     rows: 24,
@@ -327,14 +335,14 @@ fn shared_workspace_fixture() {
                 })
                 .unwrap();
             screen.set_size(24, 80);
-            // Keep both clients open on the same archive. Keyboard navigation
-            // opens the actual notes delivered by the browser, without a mock.
-            assert!(
-                screen.screen().contents().contains("> Разделы"),
-                "entry starts in the sections menu"
-            );
+        }
+        // Wait for the application to redraw at the new width before sending
+        // input. Resizing the VT parser alone only clips the previous frame.
+        if reading && !notes_requested && screen.screen().contents().contains(&narrow_frame) {
             writer.write_all(b"j\r\t").unwrap();
             writer.flush().unwrap();
+            notes_requested = true;
+            trace_step("terminal notes section requested");
         }
         if reading && !reconnecting && screen.screen().contents().contains("Общая заметка")
         {

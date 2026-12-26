@@ -296,10 +296,26 @@ jobs:
       - name: Build portable terminal fixture runner
         run: cargo build --release --locked -p localvox-setup-ui --example terminal-capture --target ${{ matrix.target }}
 
+      - name: Install Windows Bash delivery test dependencies
+        if: runner.os == 'Windows'
+        id: delivery-msys
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MSYS
+          install: curl jq tar unzip
+
       - name: Delivery contracts
+        shell: bash
         env:
           LOCALVOX_TEST_PTY_RUNNER: ${{ github.workspace }}/target/${{ matrix.target }}/release/examples/terminal-capture${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: python -m unittest discover -s scripts/tests -p "test_*delivery.py" -v
+          LOCALVOX_DELIVERY_MSYS: ${{ steps.delivery-msys.outputs.msys2-location }}
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            export LOCALVOX_TEST_BASH="$LOCALVOX_DELIVERY_MSYS/usr/bin/bash.exe"
+            export PATH="$(cygpath -u "$LOCALVOX_DELIVERY_MSYS")/usr/bin:$PATH"
+            "$(cygpath -u "$LOCALVOX_TEST_BASH")" -c 'command -v jq && command -v unzip'
+          fi
+          python -m unittest discover -s scripts/tests -p "test_*delivery.py" -v
 
       - name: Native vox registration contracts (isolated PATH/profile fixtures)
         shell: bash
