@@ -1,5 +1,5 @@
-# Сборка release-бинарников + опционально GitHub Release с вложениями.
-# Триггеры: PR, push рабочих веток (по paths), tag v* и ручной запуск.
+# PR и теги v* проходят платформенные и интерфейсные проверки.
+# Прямой push в main запускает быстрые проверки. Сборка также доступна вручную.
 
 name: Build binaries
 
@@ -22,7 +22,7 @@ on:
         required: false
         default: ""
   push:
-    branches: ["**"]
+    branches: [main]
     tags: ["v*"]
     paths:
       - "Cargo.toml"
@@ -35,6 +35,7 @@ on:
       - "src-tauri/**"
       - "ui/**"
       - ".github/workflows/build-binaries.yml"
+      - ".github/workflows/interface-tests.yml"
       - "scripts/setup-vosk.sh"
       - "scripts/setup-vosk.ps1"
       - "scripts/install-release.sh"
@@ -71,6 +72,10 @@ on:
       - "docs/release-installation.md"
       - "docs/terminal-workspace.md"
 
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('build-binaries-pr-{0}', github.event.pull_request.number) || format('build-binaries-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_JOBS: "2"
@@ -81,7 +86,7 @@ permissions:
 jobs:
   release-preflight:
     name: Release delivery preflight
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: write
@@ -98,6 +103,8 @@ jobs:
         run: python -m unittest discover -s scripts/tests -p test_publication_delivery.py -v
       - name: Local behavior runner contracts (isolated child processes)
         run: python -m unittest discover -s scripts/tests -p test_behavior_runner.py -v
+      - name: CI delivery contracts
+        run: python -m unittest discover -s scripts/tests -p test_ci_delivery.py -v
       - name: Verify the tag and actual GitHub release write access before builds
         id: release
         if: ${{ startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release) }}
@@ -118,9 +125,9 @@ jobs:
 
   model-sources:
     needs: release-preflight
-    if: ${{ inputs.artifact_run_id == '' }}
+    if: ${{ inputs.artifact_run_id == '' && (github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')) }}
     name: Public model download sources
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v6
@@ -136,7 +143,7 @@ jobs:
 
   build:
     needs: [release-preflight, model-sources]
-    if: ${{ inputs.artifact_run_id == '' }}
+    if: ${{ needs.model-sources.result == 'success' }}
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
@@ -159,7 +166,7 @@ jobs:
             desktop: false
 
           - name: windows-x86_64
-            os: windows-latest
+            os: windows-2025
             target: x86_64-pc-windows-msvc
             artifact: localvox-x86_64-pc-windows-msvc
             vosk_preset: ""
@@ -218,12 +225,38 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libasound2-dev pkg-config patchelf jq unzip zsh fish
 
-      - name: Ensure macOS installer JSON tool
+      - name: Install verified macOS delivery test tools
         if: runner.os == 'macOS'
         shell: bash
+        timeout-minutes: 5
         run: |
-          if ! command -v jq >/dev/null; then brew install jq; fi
-          if ! command -v fish >/dev/null; then brew install fish; fi
+          set -euo pipefail
+          tools="$RUNNER_TEMP/localvox-delivery-tools"
+          mkdir -p "$tools/bin"
+          cd "$tools"
+
+          download() {
+            local asset="$1" url="$2" sha="$3"
+            curl --fail --silent --show-error --location --connect-timeout 15 --max-time 60 \
+              --retry 3 --retry-max-time 120 --output "$asset" "$url"
+            printf '%s  %s\n' "$sha" "$asset" | shasum -a 256 -c -
+          }
+
+          case "$(uname -m)" in
+            x86_64) jq_arch=amd64; jq_sha=e94b266e3c26690550006abe63152b782280f4e14374accdf04cbde844f00bc0 ;;
+            arm64) jq_arch=arm64; jq_sha=2d75340ba57a4b4b4c8708a21c2dc8e958a48aaa8bba13b27f77f6e4c0eca07e ;;
+            *) echo "Unsupported macOS architecture: $(uname -m)" >&2; exit 1 ;;
+          esac
+          download bin/jq "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-macos-$jq_arch" "$jq_sha"
+          chmod +x bin/jq
+          bin/jq --version
+
+          download fish.pkg https://github.com/fish-shell/fish-shell/releases/download/4.10.0/fish-4.10.0.pkg \
+            079c9d7b691e316472223af0be9cbb3916aea29d8edba3bdb8fda0f9f51fe21b
+          sudo -n /usr/sbin/installer -pkg "$tools/fish.pkg" -target /
+          ln -s /usr/local/bin/fish bin/fish
+          bin/fish --version
+          printf '%s\n' "$tools/bin" >> "$GITHUB_PATH"
 
       - name: Install Vosk native library (Unix)
         if: runner.os != 'Windows'
@@ -439,14 +472,14 @@ jobs:
   interface:
     name: Release interface checks
     needs: release-preflight
-    if: ${{ inputs.artifact_run_id == '' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release && inputs.release_tag != '')) }}
+    if: ${{ inputs.artifact_run_id == '' && (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release && inputs.release_tag != '')) }}
     uses: ./.github/workflows/interface-tests.yml
 
   release:
     name: Publish GitHub Release
     needs: [release-preflight, build, interface]
     if: ${{ !cancelled() && needs.release-preflight.result == 'success' && ((needs.build.result == 'success' && needs.interface.result == 'success') || (inputs.publish_release && inputs.artifact_run_id != '' && needs.build.result == 'skipped' && needs.interface.result == 'skipped')) && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish_release && inputs.release_tag != '')) }}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
       actions: read

@@ -1,9 +1,6 @@
 name: Interface contracts and visuals
 
 on:
-  pull_request:
-  push:
-    branches: ["**"]
   workflow_dispatch:
   workflow_call:
 
@@ -12,7 +9,7 @@ permissions:
 
 jobs:
   windows:
-    runs-on: windows-latest
+    runs-on: windows-2025
     env:
       # Never create/accept visual baselines in a normal or CI test run.
       INSTA_UPDATE: "no"

@@ -89,6 +89,8 @@ curl -fsSL https://github.com/cascad/localvox-light/releases/latest/download/ins
 
 Для проверки ещё не опубликованных изменений можно скачать артефакт нужной платформы из
 [Build binaries](https://github.com/cascad/localvox-light/actions/workflows/build-binaries.yml).
+Полный набор артефактов собирается для PR, тегов `v*` и при ручном запуске
+**Run workflow**. Обычный push в `main` запускает быстрые проверки поставки.
 Распаковать внешнюю ZIP-обёртку GitHub: внутри будет `localvox-<target>.zip` для
 Windows либо `.tar.gz` для Mac. Передать именно внутренний архив установщику:
 

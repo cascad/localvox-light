@@ -23,6 +23,37 @@ spec.loader.exec_module(smoke)
 
 
 class InstalledCheckContracts(unittest.TestCase):
+    def test_only_pr_tags_and_manual_runs_start_platform_builds(self):
+        workflows = ROOT / '.github/workflows'
+        build = (workflows / 'build-binaries.yml').read_text(encoding='utf-8')
+        triggers, jobs = build.split('\njobs:', 1)
+        self.assertIn('\n  pull_request:', triggers)
+        self.assertIn('\n  workflow_dispatch:', triggers)
+        self.assertIn('\n  push:\n    branches: [main]\n    tags: ["v*"]', triggers)
+        self.assertIn("cancel-in-progress: ${{ github.event_name == 'pull_request' }}", triggers)
+        model = jobs.split('\n  model-sources:', 1)[1].split('\n  build:', 1)[0]
+        self.assertIn("github.event_name != 'push' || startsWith(github.ref, 'refs/tags/v')", model)
+        self.assertIn('needs: [release-preflight, model-sources]', jobs)
+        self.assertIn("if: ${{ needs.model-sources.result == 'success' }}", jobs)
+        interface, release = jobs.split('\n  interface:', 1)[1].split('\n  release:', 1)
+        self.assertIn("github.event_name == 'pull_request' || startsWith(github.ref, 'refs/tags/v')", interface)
+        self.assertIn('uses: ./.github/workflows/interface-tests.yml', interface)
+        self.assertIn("needs.build.result == 'success' && needs.interface.result == 'success'", release)
+        self.assertIn("inputs.publish_release && inputs.artifact_run_id != ''", release)
+        standalone = (workflows / 'interface-tests.yml').read_text(encoding='utf-8')
+        event_block = standalone.split('\non:\n', 1)[1].split('\n\n', 1)[0]
+        self.assertEqual(event_block.splitlines(), ['  workflow_dispatch:', '  workflow_call:'])
+
+    def test_macos_test_tools_use_bounded_verified_binary_downloads(self):
+        workflow = (ROOT / '.github/workflows/build-binaries.yml').read_text(encoding='utf-8')
+        step = workflow.split('name: Install verified macOS delivery test tools', 1)[1].split('\n      - name:', 1)[0]
+        self.assertIn("if: runner.os == 'macOS'", step)
+        self.assertIn('timeout-minutes: 5', step)
+        self.assertIn('--connect-timeout 15 --max-time 60', step)
+        self.assertIn('shasum -a 256 -c -', step)
+        self.assertIn('/usr/sbin/installer -pkg', step)
+        self.assertNotIn('brew', step)
+
     def test_unix_native_jobs_cover_archive_names_and_copied_settings_ownership(self):
         workflow = (ROOT / '.github/workflows/build-binaries.yml').read_text(encoding='utf-8')
         step = workflow.split('name: Native archive boundaries and aliased settings HTTP fixture', 1)[1].split('\n      - name:', 1)[0]
